@@ -114,6 +114,10 @@ the disk on a write; after an unclean shutdown, or at the next boot
 after an evaluator writing to it was killed, its cache directory starts
 empty, fetched trees in the shared cache included.
 
+A process opens each cache once, however its path is spelled and
+through any symlink to it: the fetcher and a `tarmac://` store on the
+same directory share it.
+
 ## Installation
 
 On NixOS, add the flake input and import the module:
