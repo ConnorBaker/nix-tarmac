@@ -155,7 +155,8 @@ void order(const std::string &dir) {
 }
 
 // in a cache a fetch stored in, commit() too puts the marker first and
-// flushes neither pack nor index
+// flushes neither pack nor index; after another handle's sync() removed
+// the marker, the next commit() writes it again
 void after_fetch(const std::string &dir) {
   (void)fetch(dir);
   auto cas = PackCas::open(dir);
@@ -165,6 +166,15 @@ void after_fetch(const std::string &dir) {
   cas->commit();
   logging = false;
   assert(calls == "frd");
+  {
+    auto other = PackCas::open(dir);
+    (void)other->put("synced elsewhere");
+    other->sync();
+  }
+  assert(!std::filesystem::exists(dir + "/unsynced"));
+  (void)cas->put("again");
+  cas->commit();
+  assert(line_of(dir + "/unsynced") == line_of(kBootId));
 }
 
 // the marker of another boot: the open empties the cache, the fetched
