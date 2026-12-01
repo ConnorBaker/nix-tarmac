@@ -46,19 +46,27 @@ Each follow-up is a draft stacked on the draft named, restoring behaviour the ea
 | 25 | `tests-pack-fdatasynced-before-index` | `c831d0b6c59d2eccc31c8620b13bf864fbe5ce13` | G3 (#73) | #47 | test: the pack is on disk before an index names it |
 | 26 | `pack-cas-keep-cache-other-lmdb-build` | `07af9e33fb1f83393a717c27e35c15b881359335` | G4 (#70) | #54 | an index written by another LMDB build keeps the cache and names the remedy |
 | 27 | `one-cache-check-symlinked-reset` | `26d22389cc324ebc09f6b38bc9cbb82d418631b0` | G6 (#72) | #45 | one-cache: a symlinked cache reset during the run |
-| 28 | - | `69dfff33bdcb79d1f58d5bb5cf2f2c6bcee297ab` | G2 (first tip) | #64 | a reset says why; replaced by merge 32 |
-| 29 | - | `18cab94d1ff6f66b4fb803f034c09b2f0dfc5083` | G8 | #69 | every cache commits without a sync behind the boot marker |
+| 28 | - | `69dfff33bdcb79d1f58d5bb5cf2f2c6bcee297ab` | G2 (first tip) | #64 | a reset says why; superseded by merges 32 and 38 |
+| 29 | - | `18cab94d1ff6f66b4fb803f034c09b2f0dfc5083` | G8 (first tip) | #69 | every cache commits without a sync behind the boot marker; superseded by merge 39 |
 | 30 | `readme-one-handle-per-cache` | `00efd15ea598eac774c16a2ac77c1bba0c88ac92` | G11 (#75) | #45 | README: when two paths to a cache share one handle |
 | 31 | `tests-cloexec-after-compaction` | `8b3567579fe4f7409393341a865d3982151ba0a9` | G14 (#74) | #50 | cloexec_test probes once a compaction has mapped its pack |
-| 32 | - | `b89bb41b64612b3fb78f5bffdb04de70263d5c38` | G2 | #64 | a reset says why, on stderr and in the system log; a failed poison step is logged; the `tests-clang` check |
-| 33 | - | `1bf2ae2a66f66b5039896ad8bcca155d87e4a748` | G5 | merge of #71 into #67 | the exit check keeps a failing process's status |
-| 34 | - | `fb0e5353579ce7254b42ff0e67a73ba163873319` | G10 | #63 | open() opens the directory a symlinked cache path names |
+| 32 | - | `b89bb41b64612b3fb78f5bffdb04de70263d5c38` | G2 (second tip) | #64 | superseded by merge 38 |
+| 33 | `store-keep-failing-status-at-exit` | `1bf2ae2a66f66b5039896ad8bcca155d87e4a748` | G5 (#76) | merge of #71 into #67 | the exit check keeps a failing process's status |
+| 34 | - | `fb0e5353579ce7254b42ff0e67a73ba163873319` | G10 (first tip) | #63 | superseded by merge 37 |
+| 35 | - | `ff8dd713b203b21eea5c157471b17d36ddfe3584` | G9(e), G9(f) | - | test glue: commit_test and marker_test count as the union commits |
+| 36 | `tests-eval-store-count-under-boot-marker` | `d98cf516be5e7f3427906c1711c90af330afc114` | G16 (#78) | merge of #69 into #59 | eval-store counts no index flush per object behind the boot marker |
+| 37 | `pack-cas-open-symlinked-cache-dir` | `94959536cd5a701deb88776429b9507c9d06ad00` | G10 (#77) | #63 | open() opens the directory a symlinked cache path names, retrying the resolve while a reset races it |
+| 38 | `pack-cas-say-why-reset-drops-cache` | `3984f139c6d72eed701f147508cd16aaffe5ad59` | G2 (#79) | #64 | a reset says why, on stderr and in the system log; a failed poison step is logged; the `tests-clang` check |
+| 39 | - | `20ef6acb29a7af432380829bd80ee9ce58013fb9` | G8 | #69 | every cache commits without a sync behind the boot marker |
 
-An opener without a boot identity that finds a marker throws and leaves the cache (#69, G8), where the earlier integration reset it: a reset there could remove a store that another process is using.
+Merge 35 is a commit of the union, not a merge: the G9 test glue.
 
-## Not merged yet
+Where a follow-up's later tip does not descend from its earlier one, the merge of the later tip resolves to the earlier merge's result plus the difference between the two tips.
 
-- G16 (#59's eval-store check counts no flush behind the marker): merged when ready.
+Deliberate changes from the earlier integration: an opener without a boot identity that finds a marker throws and leaves the cache (#69, G8), where the earlier integration reset it, because a reset there could remove a store that another process is using. The open-path resolve is retried while a reset races it (G10), where the earlier integration's `cache_key` threw.
+
+## Not merged
+
 - G7 (plugin-git check under the git-pinned Nix): waits on upstream's nix-git bump.
 
 Dropped from the earlier integration: `nix-git-re2c` (#43's nixpkgs gives nix-expr re2c).
