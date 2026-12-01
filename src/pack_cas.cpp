@@ -70,9 +70,6 @@ constexpr size_t kMinCompressSize = 64;
 constexpr std::string_view kPackPrefix = "pack.";
 // mismatch wipes the cache; bump when IndexEntry or the pack encoding changes
 constexpr std::string_view kFormat = "2";
-// the format of a cache created on a system with a boot identity, until a
-// batch ended by sync() makes it an ordinary one
-constexpr std::string_view kEvalOnly = "2-eval-only";
 // names the boot of the commits made without a sync
 constexpr const char *kMarker = "unsynced";
 
@@ -418,7 +415,7 @@ struct PackCas::Impl {
     if (unsynced) {
       try {
         begin_batch();
-        commit_batch(true, false);
+        commit_batch(true);
       } catch (...) {
         if (wtxn != nullptr) {
           abort_batch();
@@ -591,21 +588,16 @@ struct PackCas::Impl {
   }
 
   // Durable: pack and index are on disk at return, with every earlier
-  // commit, and a batch that stored makes the cache an ordinary one. Not
-  // durable, in an eval-only cache on a system with a boot identity: the
-  // commit waits for no disk, after a marker that names the boot. Not
-  // durable elsewhere: the pack is on disk, the index's meta page is not.
+  // commit. Not durable, on a system with a boot identity: the commit
+  // waits for no disk, after a marker that names the boot. Not durable
+  // without one: the pack is on disk, the index's meta page is not.
   // On a failure the flock is released, and the batch is discarded
   // unless its index commit was already done (a failed flush). Only a
   // failed flush before the commit of an ingest's caller's batch ends
   // nothing.
-  void commit_batch(bool durable, bool stored = true) {
+  void commit_batch(bool durable) {
     auto mapping = current();
-    const bool eval = eval_only(wtxn);
-    const bool marked = !durable && eval && !boot.empty();
-    if (!marked && eval && stored) {
-      write_format(wtxn, kFormat);
-    }
+    const bool marked = !durable && !boot.empty();
     try {
       if (marked) {
         mark_unsynced();
@@ -765,7 +757,7 @@ struct PackCas::Impl {
     MDB_val val;
     const int res = mdb_get(txn, meta, &key, &val);
     if (res == MDB_SUCCESS) {
-      if (to_view(val) != kFormat && to_view(val) != kEvalOnly) {
+      if (to_view(val) != kFormat) {
         throw CorruptError("unsupported cache format");
       }
       return;
@@ -778,23 +770,8 @@ struct PackCas::Impl {
     if (stats.ms_entries != 0) {
       throw CorruptError("cache predates format versioning");
     }
-    write_format(txn, boot.empty() ? kFormat : kEvalOnly);
-  }
-
-  void write_format(MDB_txn *txn, std::string_view format) const {
-    MDB_val key = to_val("format");
-    MDB_val val = to_val(format);
+    val = to_val(kFormat);
     mdb_check(mdb_put(txn, meta, &key, &val, 0), "mdb_put format");
-  }
-
-  [[nodiscard]] auto eval_only(MDB_txn *txn) const -> bool {
-    MDB_val key = to_val("format");
-    MDB_val val;
-    const int res = mdb_get(txn, meta, &key, &val);
-    if (res != MDB_NOTFOUND) {
-      mdb_check(res, "mdb_get format");
-    }
-    return res == MDB_SUCCESS && to_view(val) == kEvalOnly;
   }
 
   // only safe with the writer lock. Lists and unlinks through the
