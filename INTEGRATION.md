@@ -46,10 +46,11 @@ Each follow-up is a draft stacked on the draft named, restoring behaviour the ea
 | 25 | - | `c831d0b6c59d2eccc31c8620b13bf864fbe5ce13` | G3 | #47 | test: the pack is on disk before an index names it |
 | 26 | - | `07af9e33fb1f83393a717c27e35c15b881359335` | G4 | #54 | an index written by another LMDB build keeps the cache and names the remedy |
 | 27 | - | `26d22389cc324ebc09f6b38bc9cbb82d418631b0` | G6 | #45 | one-cache: a symlinked cache reset during the run |
+| 28 | - | `69dfff33bdcb79d1f58d5bb5cf2f2c6bcee297ab` | G2 | #64 | a reset says why, on stderr and in the system log; the `tests-clang` check |
 
 ## Not merged yet
 
-- G2 (a reset says why, and the `tests-clang` check, on #64), G5 (the exit check keeps a nonzero status, on #67), G8 (the whole-cache boot marker, on #69), G9 (above): merged when ready.
+- G5 (the exit check keeps a nonzero status, on #67), G8 (the whole-cache boot marker, on #69), G9 (above): merged when ready.
 - G7 (plugin-git check under the git-pinned Nix): waits on upstream's nix-git bump.
 
 Dropped from the earlier integration: `nix-git-re2c` (#43's nixpkgs gives nix-expr re2c).
