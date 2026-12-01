@@ -60,6 +60,7 @@ Each follow-up is a draft stacked on the draft named, restoring behaviour the ea
 | 39 | `store-commit-without-sync-every-cache` | `20ef6acb29a7af432380829bd80ee9ce58013fb9` | G8 (#80) | #69 | every cache commits without a sync behind the boot marker |
 | 40 | - | `1bb5597caebfc33c4b45d8257048917b01ef192f` | G9(e) | - | test glue: commit_test hides the boot id to run #57's count |
 | 41 | - | `c981b8819f02c4b7c1f7c2783d4deb3eb1374b80` | - | - | tests-clang builds with Clang 22 (llvmPackages_22), as the earlier integration's check did |
+| 42 | - | `8a811823701a5764f113a57d20f2e9a496a882e1` | G17 | #80 | a sync() without a batch, and every close, syncs and removes a marker of this boot that a killed writer left |
 
 Rows 35, 40 and 41 are commits of the union, not merges. So is `78733c242552e4ecf8c03069af6f8c1ce5e6ca57`, G9(d), made after merge 23. G9(a), (b), (c) and (g) are in merge 23's resolution.
 
@@ -75,11 +76,9 @@ Deploying this branch over the earlier integration changes the following on the 
 - Directories that an earlier reset left as `<dir>.reset.<pid>.<time>` are no longer swept (#63 removes only its own `<dir>.reset`). Remove them by hand once after deploy.
 - The fetcher's cache key is now "tarmac2" (upstream main), so each tarball is downloaded again once.
 - A tarball download is written to a file before it is ingested (#68), so the transfer no longer overlaps the ingest.
-- Until G17 is merged, a process that closes its store no longer syncs away a marker that a killed writer of this boot left. An unclean shutdown in that window empties the cache.
 
 ## Not merged
 
-- G17 (sync() without a batch flushes and removes a marker of this boot, on #80): pending.
 - G11b (the README sentence on a bind mount of a cache): held by the boundary.
 - G7 (plugin-git check under the git-pinned Nix): waits on upstream's nix-git bump.
 
