@@ -78,8 +78,9 @@
           # glibc's fortified <bits/syslog.h> routes syslog() to
           # __vsyslog_chk under Clang, to __syslog_chk under GCC; the tests
           # interpose both, and only this check builds them with Clang
+          # (Clang 22, the release the earlier integration's check used)
           tests-clang = scope.tests.override {
-            inherit (nixpkgs.legacyPackages.${system}.llvmPackages) stdenv;
+            inherit (nixpkgs.legacyPackages.${system}.llvmPackages_22) stdenv;
           };
         }
       );
