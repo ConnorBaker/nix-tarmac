@@ -46,7 +46,7 @@ foreach t : ['model_test', 'corrupt_test', 'nar_test', 'crash_test', 'gc_test',
              'root_flush_test', 'cloexec_test', 'ingest_root_test',
              'commit_test', 'ingest_spooled_test', 'reset_test',
              'ingest_lock_test', 'poison_test', 'flush_poison_test',
-             'marker_test']
+             'marker_test', 'pack_durable_test']
   test(t, executable(t, 'tests' / t + '.cpp', dependencies: core_dep),
     timeout: 300)
 endforeach
