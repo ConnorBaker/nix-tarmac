@@ -30,6 +30,19 @@ mdb_dbi_open(MDB_txn *txn, const char *name, unsigned flags, MDB_dbi *dbi) {
   }
   return real(txn, name, flags, dbi);
 }
+
+// the next realpath of this path first moves it aside, as a reset does
+static std::string realpath_moves;
+extern "C" __attribute__((visibility("default"))) char *
+realpath(const char *path, char *resolved) noexcept {
+  static const auto real =
+      reinterpret_cast<decltype(&realpath)>(dlsym(RTLD_NEXT, "realpath"));
+  if (!realpath_moves.empty() && realpath_moves == path) {
+    std::filesystem::rename(path, realpath_moves + ".reset");
+    realpath_moves.clear();
+  }
+  return real(path, resolved);
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -302,6 +315,20 @@ int main(int argc, char **argv) {
     dbi_open_result = MDB_READERS_FULL;
     assert(fails_naming(alias));
     printf("symlinked dir reset ok\n");
+  }
+
+  // a reset takes the name between open's create_directories and its
+  // resolve: the open makes a cache at the path
+  {
+    const std::string moved = dir + "/moved";
+    realpath_moves = moved;
+    bool opened = false;
+    try {
+      opened = PackCas::open(moved) != nullptr;
+    } catch (const std::exception &) {
+    }
+    assert(realpath_moves.empty() && opened);
+    printf("moved before resolve ok\n");
   }
 #endif
 

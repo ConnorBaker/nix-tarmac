@@ -844,11 +844,18 @@ PackCas::~PackCas() = default;
 
 auto PackCas::open(const std::string &spelled) -> std::unique_ptr<PackCas> {
   // the resolved directory: a reset renames it, so a symlink to the cache
-  // still names the cache after one. Errors name the path as spelled.
+  // still names the cache after one. A reset that takes the name between
+  // the two calls asks for both again, as in open_once.
   std::string dir;
   try {
-    std::filesystem::create_directories(spelled);
-    dir = std::filesystem::canonical(spelled).string();
+    std::error_code err;
+    do {
+      std::filesystem::create_directories(spelled);
+      dir = std::filesystem::canonical(spelled, err).string();
+    } while (err == std::errc::no_such_file_or_directory);
+    if (err) {
+      throw std::filesystem::filesystem_error("canonical", spelled, err);
+    }
   } catch (const std::exception &failure) {
     throw std::runtime_error("cache " + spelled + ": " + failure.what());
   }
