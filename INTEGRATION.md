@@ -1,0 +1,59 @@
+# The `integration` branch
+
+This branch is upstream `main` (Mic92/nix-tarmac) with this fork's open draft pull requests merged into it, one `git merge --no-ff` per head, in the order below, then the follow-up drafts that restore behaviour the earlier integration had. It is what the farm builds and runs; it is not meant to go upstream as a whole. Each draft goes upstream on its own.
+
+A stacked draft is merged once, at the top of its stack; the drafts it carries are named in "Carries". When two drafts touch the same lines, the merge of the later one resolves it, and that merge commit's message names the files.
+
+Base `main` commit: `7b58282f9b0d382598b5beddea7325a8fa4fb663`
+
+## Merged drafts
+
+| Merge order | Branch | Head sha merged | Draft | Carries | Description |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `clear-dead-readers` | `2d27a4f4c5560f84c221e12479cfcd8e820d3640` | #31 |  | pack_cas: clear dead readers' slots before each write txn |
+| 2 | `is-derivation-file-name` | `d399cd6a11269f54f82416679ca081dd8c37f6c4` | #39 |  | store: check a derivation file name without nix::isDerivation |
+| 3 | `open-rereads-generation-under-flock` | `e8a1a51c95a937d39b6411d01da0cd1cf8e9e63e` | #40 |  | pack_cas: read the live generation under the writer flock |
+| 4 | `crash-test-kill-after-logged-batches` | `11f0cac4ca41720fb43326f2a78d294cfb259a4d` | #41 |  | tests/crash_test: kill crash_recovery's writers after logged batches |
+| 5 | `tests-compare-bytes-read-back` | `d37e48e4e4f369d3d07bbdd63c4148a29723caca` | #42 |  | tests: compare blobs read back with the bytes stored, not their presence |
+| 6 | `flake-lock-nixpkgs-89db5ee` | `6a44ecab5a194089ed1c328e01d1940fdc2ef091` | #43 |  | flake.lock: bump nixpkgs to 89db5ee, which packages Nix 2.36 |
+| 7 | `compact-keeps-new-pack` | `9ef3ab2a948329d69b56b7e452f100070f1afdee` | #44 |  | pack_cas: keep the new pack when compact()'s flush fails after commit |
+| 8 | `store-key-resolved-path` | `cd51176529f0786947e70cea7ab89c4d334c74df` | #45 |  | plugin: key the per-directory store on the resolved path |
+| 9 | `gc-keep-set-under-lock` | `8eb5edc6b9d4d54a62fe60c9ae6672517ac010c9` | #46 |  | gc: decide the keep-set under the writer lock |
+| 10 | `dir-fsync-before-index` | `13d442fa94f734b17d618f980ec5dddf5f20a5e3` | #47 |  | pack_cas: fsync the directory before an index names a new pack |
+| 11 | `root-records-one-transaction` | `3ec6944489800491341b233131f70195f0188458` | #49 |  | tree: write root records a transaction at a time, not a root at a time |
+| 12 | `index-data-file-cloexec` | `338f889c3eb04352262ff5e19ccc50134e9c66b0` | #50 |  | pack_cas: set close-on-exec on the index's data file |
+| 13 | `model-test-no-sync-wait` | `a99f6805ff426b02d4d462fd9a30744763f14ffd` | #51 |  | tests/model_test: stop waiting for syncs nothing here can observe |
+| 14 | `nix-filename-dir-entries` | `20975539ace81110638e76a7633311208357ed1f` | #52 |  | plugin: name directory entries with nix::Filename where Nix does |
+| 15 | `tree/root-committed-pieces` | `7cc855c2a98f4b1c78d6b27bd458bcd906e9c45f` | #61 |  | tree: root each committed piece of a large ingest |
+| 16 | `tests-watchdog-budget` | `1738f34f41580ddefc76c737c26ab1d83723c956` | #65 |  | tests: end a test after 3400 s of running time, under a watchdog |
+| 17 | `tests/count-eval-store-index-flushes` | `88cf8ba9166ca1c42d04674bb9a94c7e82b07a82` | #59 | #55, #57 | tests: count the index flushes of an eval-store write |
+| 18 | `fetch-download-archive-to-file` | `ce4a394bb17f789fc16ad40e68e13f1c260d1795` | #68 | #48 | tarmac: write a tarball download to a file before ingesting it |
+| 19 | `pack-cas/stale-handle-says-replaced` | `d348870c17cefa8ae8f4ffc38aecf896e09c74b4` | #62 |  | pack_cas: say that the cache was replaced where a stale handle fails |
+| 20 | `poison-cache-on-index-flush-failure` | `481345172bf0d9c17740adba13ae6ee978be845b` | #64 | #44, #53, #54, #60, #63 | pack_cas: poison the cache when an index flush fails |
+| 21 | `pack-cas-refuse-replaced-cache` | `8523eb3297a3efedef9ea087fc2383eb652d19b2` | #66 | #62 | Refuse writes and valid lookups in a cache a reset replaced |
+| 22 | `store-fail-at-exit-after-reset` | `999adaf4baa33a4217a1efbbbe4891f46baa3e03` | #67 | #62 | store: fail at exit when a reset replaced the cache a path came from |
+| 23 | `store-boot-marker-unsynced-eval-commits` | `dd7128ec1546b050b8afe7b0a9d0eaf4ca00e332` | #69 | #53, #54, #63 | an eval-only cache commits without a sync, after a marker naming the boot |
+
+#57 and #69 both add `PackCas::commit()`. Merge 23 keeps both: an eval-only cache on a system with a boot identity takes #69's path, and every other cache takes #57's (the pack synced, the index's meta page not). The same merge also makes a failed directory sync or marker write end the batch the way a failed pack sync does, and makes `commit()` refuse writes on a poisoned handle the way `sync()` does. No single draft has these changes; they are offered as follow-up G9 once the drafts they join have landed.
+
+## Merged follow-ups
+
+Each follow-up is a draft stacked on the draft named, restoring behaviour the earlier integration had.
+
+| Merge order | Branch | Head sha merged | Follow-up | Stacked on | Description |
+| --- | --- | --- | --- | --- | --- |
+| 24 | - | `39e66fbe4e1dd6f60ae6a4de665b79fe5ed525fd` | G1 | #66 | a lookup by hash part refuses a path of a replaced cache; C API check |
+| 25 | - | `c831d0b6c59d2eccc31c8620b13bf864fbe5ce13` | G3 | #47 | test: the pack is on disk before an index names it |
+| 26 | - | `07af9e33fb1f83393a717c27e35c15b881359335` | G4 | #54 | an index written by another LMDB build keeps the cache and names the remedy |
+| 27 | - | `26d22389cc324ebc09f6b38bc9cbb82d418631b0` | G6 | #45 | one-cache: a symlinked cache reset during the run |
+
+## Not merged yet
+
+- G2 (a reset says why, and the `tests-clang` check, on #64), G5 (the exit check keeps a nonzero status, on #67), G8 (the whole-cache boot marker, on #69), G9 (above): merged when ready.
+- G7 (plugin-git check under the git-pinned Nix): waits on upstream's nix-git bump.
+
+Dropped from the earlier integration: `nix-git-re2c` (#43's nixpkgs gives nix-expr re2c).
+
+The `integration: describe the merged drafts` commit only adds or updates this file and `maintainers/integration-status.sh`.
+
+`maintainers/integration-status.sh [remote]` compares each row with the remote: branch head, and whether that head is merged here.
