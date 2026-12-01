@@ -84,5 +84,18 @@ lib.makeScope newScope (
       nix = nixVersions.latest;
       plugin = self.default;
     };
+
+    # a tree read through the plugin's accessor is the builtin fetcher's
+    fetch-tree = self.callPackage ./fetch-tree.nix {
+      nix = nixVersions.latest;
+      plugin = self.default;
+    };
+
+    # an object stored through the eval store is one synchronous flush of
+    # the index
+    eval-store = self.callPackage ./eval-store.nix {
+      nix = nixVersions.latest;
+      plugin = self.default;
+    };
   }
 )

@@ -70,6 +70,8 @@
         // nixpkgs.lib.optionalAttrs nixpkgs.legacyPackages.${system}.stdenv.hostPlatform.isLinux {
           # strace
           inherit (scope) one-cache;
+          # run on Linux only so far
+          inherit (scope) fetch-tree eval-store;
         }
       );
 
