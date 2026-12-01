@@ -17,6 +17,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -73,6 +74,11 @@ constexpr std::string_view kFormat = "2";
 }
 
 void mdb_check(int res, const char *what) {
+  // lmdb.h: the index is damaged, or in a format this LMDB does not read
+  if (res == MDB_INVALID || res == MDB_CORRUPTED || res == MDB_PAGE_NOTFOUND ||
+      res == MDB_VERSION_MISMATCH) {
+    throw CorruptError(std::string(what) + ": " + mdb_strerror(res));
+  }
   if (res != MDB_SUCCESS) {
     throw std::runtime_error(std::string(what) + ": " + mdb_strerror(res));
   }
@@ -163,12 +169,14 @@ public:
   auto operator=(const WriteTxn &) -> WriteTxn & = delete;
   auto operator=(WriteTxn &&) -> WriteTxn & = delete;
   [[nodiscard]] auto get() const -> MDB_txn * { return txn_; }
-  void commit() {
+  // LMDB's result: a caller checks it with Impl::check_flush
+  [[nodiscard]] auto commit() -> int {
     if (owned_) {
       MDB_txn *txn = txn_;
       txn_ = nullptr;
-      mdb_check(mdb_txn_commit(txn), "txn_commit");
+      return mdb_txn_commit(txn);
     }
+    return MDB_SUCCESS;
   }
 
 private:
@@ -351,6 +359,11 @@ struct PackCas::Impl {
   uint64_t end = 0;           // pack size including current batch
   uint64_t batch_bytes = 0;
   bool dir_synced = false; // by this handle, before its first commit
+  // the batch was open when an ingest began: it is that caller's, and a
+  // failed pack flush leaves it open
+  bool callers_batch = false;
+  // a flush of the index failed: this handle takes no further write
+  std::atomic<bool> flush_failed{false};
 
   std::string compress_buf;
   std::function<void(std::string_view)> size_commit_hook;
@@ -464,14 +477,17 @@ struct PackCas::Impl {
     (void)lock_writer([] { return false; });
   }
 
-  // false, without the lock, once done() says there is no more need of it
-  template <typename Done> auto lock_writer(Done done) const -> bool {
+  // false, without the lock, once done() says there is no more need of it.
+  // The lock is the writer's, or the one on another descriptor of the handle.
+  template <typename Done>
+  auto lock_writer(Done done, const int Impl::*fd = &Impl::lock_fd) const
+      -> bool {
     for (std::chrono::milliseconds waited{0};; waited += kLockPoll) {
       lock_denied = false;
       if (done()) {
         return false;
       }
-      if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+      if (flock(this->*fd, LOCK_EX | LOCK_NB) == 0) {
         return true;
       }
       lock_denied = true;
@@ -504,6 +520,7 @@ struct PackCas::Impl {
       end = committed_end = mapping->file_size();
       mapping->size = end;
       batch_bytes = 0;
+      callers_batch = false;
     } catch (...) {
       if (wtxn != nullptr) {
         mdb_txn_abort(wtxn);
@@ -530,6 +547,9 @@ struct PackCas::Impl {
     }
   }
 
+  // On a failure the flock is released, and the batch is discarded
+  // unless its index commit was already done (a failed flush). Only a
+  // failed pack flush of an ingest's caller's batch ends nothing.
   void commit_batch(bool durable) {
     auto mapping = current();
     if (!dir_synced) {
@@ -537,23 +557,65 @@ struct PackCas::Impl {
       dir_synced = true;
     }
     if (data_sync(mapping->pack_fd) < 0) {
+      const int err = errno;
+      if (!callers_batch) {
+        abort_batch();
+      }
+      errno = err;
       sys_err("fdatasync pack");
     }
-    mdb_check(mdb_txn_commit(wtxn), "txn_commit");
-    wtxn = nullptr;
-    // else the meta page waits for the index's next flush: until then a
-    // crash may undo this commit, as it may a commit outside a batch
-    if (durable) {
-      mdb_check(mdb_env_sync(env, 1), "env_sync");
+    const int res = mdb_txn_commit(wtxn);
+    wtxn = nullptr; // freed by LMDB, committed or not
+    if (res != MDB_SUCCESS) {
+      abort_batch();
+      check_flush(res, "txn_commit");
     }
     committed_end = end;
     mapping->size = end;
+    // else the meta page waits for the index's next flush: until then a
+    // crash may undo this commit, as it may a commit outside a batch
+    const int synced = durable ? mdb_env_sync(env, 1) : 0;
     unlock_writer();
+    check_flush(synced, "env_sync");
+  }
+
+  // The result of a commit or of mdb_env_sync. A positive one is taken as
+  // a failed flush of the index: the cache is marked, this handle takes no
+  // further write, and the next open resets the cache. A commit flushes
+  // too (lmdb.h, on MDB_NOMETASYNC). LMDB's own codes are negative and
+  // change nothing here. No list of errno values is kept: ENOMEM and EINTR
+  // are answered as EIO is. Where a call of the mark fails too the handle
+  // still refuses, and the error says both failures.
+  void check_flush(int res, const char *what) {
+    if (res > 0) {
+      flush_failed = true;
+      if (const int err = poison(); err != 0) {
+        std::string both = std::string(what) + ": " + mdb_strerror(res);
+        both += "; the mark for a reset was not created and flushed: ";
+        both += strerror(err);
+        throw std::runtime_error(both);
+      }
+    }
+    mdb_check(res, what);
+  }
+
+  // A batch that this thread began while another thread's commit was
+  // failing is dropped here, so that the refusal leaves the writer free.
+  void check_writable() {
+    if (flush_failed) {
+      if (batch_txn() != nullptr) {
+        abort_batch();
+      }
+      throw std::runtime_error("a flush of the cache's index failed: this "
+                               "handle takes no more writes");
+    }
   }
 
   void abort_batch() {
-    mdb_txn_abort(wtxn);
-    wtxn = nullptr;
+    if (wtxn != nullptr) {
+      mdb_txn_abort(wtxn);
+      wtxn = nullptr;
+    }
     // drop appended-but-uncommitted bytes; we still hold the flock
     auto mapping = current();
     if (ftruncate(mapping->pack_fd, static_cast<off_t>(committed_end)) == 0) {
@@ -650,6 +712,22 @@ struct PackCas::Impl {
     }
     closedir(entries);
   }
+
+  // The file's name is the mark and nothing reads its bytes. It is created
+  // through the descriptor, so a handle of a cache that a reset removed
+  // cannot mark the new one, and the file and then the directory are
+  // flushed, as fsync(2) asks for a new name. Returns 0, or the errno of
+  // one of the three calls that failed.
+  [[nodiscard]] auto poison() const noexcept -> int {
+    const int fd = open_at(dir_fd, "poison", O_WRONLY | O_CREAT | O_CLOEXEC);
+    if (fd < 0) {
+      return errno;
+    }
+    const int file = fsync(fd) < 0 ? errno : 0;
+    close(fd);
+    const int name = fsync(dir_fd) < 0 ? errno : 0;
+    return file != 0 ? file : name;
+  }
 };
 
 PackCas::PackCas(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -661,7 +739,7 @@ auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
     auto impl = std::make_unique<Impl>();
     try {
       open_once(dir, impl.get());
-    } catch (const std::exception &) {
+    } catch (const std::exception &failure) {
       // Another process's reset removed the directory this attempt had
       // opened, so its pack was not found there. The path may name that
       // process's new cache by now, and the failure says nothing about it:
@@ -675,18 +753,60 @@ auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
       if (reset || impl->lock_denied) {
         throw;
       }
+      if (dynamic_cast<const CorruptError *>(&failure) == nullptr) {
+        // any other failure says nothing about the cache's content: the cache
+        // stays, and the error says where it is
+        throw std::runtime_error("cache " + dir + ": " + failure.what());
+      }
+      // Openers that found this directory's index damaged take turns on a
+      // lock of the directory, which no writer takes. The first takes the
+      // name from it with one rename and removes it under a name that no
+      // open() uses, after what a reset that was killed left there; the
+      // others find that the path names it no more, and open what is there.
+      // The lock goes with the attempt's descriptor; a wait for it ends as a
+      // wait for the writer lock ends, and its error is thrown. Where the
+      // directory cannot be locked or renamed, as under a parent that is not
+      // writable, the cache is emptied in place.
+      const auto gone = [&] { return !names_dir(dir, impl->dir_fd); };
+      bool locked = false;
+      try {
+        if (!impl->lock_writer(gone, &Impl::dir_fd) || gone()) {
+          continue;
+        }
+        locked = true;
+      } catch (const std::system_error &) {
+      }
       reset = true;
+      const std::string aside = dir + ".reset";
       std::error_code err;
-      std::filesystem::remove_all(dir, err);
+      std::filesystem::remove_all(aside, err);
+      const bool moved = locked && rename(dir.c_str(), aside.c_str()) == 0;
+      std::filesystem::remove_all(moved ? aside : dir, err);
       continue;
     }
-    return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
+    // The index and the lock were opened by path after the directory. A
+    // reset in between took the name from the directory: its packs are not
+    // the ones of the index at the path.
+    if (names_dir(dir, impl->dir_fd)) {
+      return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
+    }
   }
 }
 
 void PackCas::open_once(const std::string &dir, Impl *impl) {
   impl->dir = dir;
-  std::filesystem::create_directories(dir);
+  // Before the index, whose damage is answered through this descriptor. A
+  // reset that takes the name between the two calls asks for both again.
+  do {
+    std::filesystem::create_directories(dir);
+    impl->dir_fd = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  } while (impl->dir_fd < 0 && errno == ENOENT);
+  if (impl->dir_fd < 0) {
+    sys_err("open " + dir);
+  }
+  if (faccessat(impl->dir_fd, "poison", F_OK, 0) == 0) {
+    throw CorruptError("the cache is marked for a reset");
+  }
   const std::string idx_dir = dir + "/index";
   if (mkdir(idx_dir.c_str(), kDirMode) < 0 && errno != EEXIST) {
     sys_err("mkdir " + idx_dir);
@@ -715,20 +835,26 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
   begin_write(impl->env, &txn);
   uint64_t gen = 0;
   try {
-    mdb_check(mdb_dbi_open(txn, "blobs", MDB_CREATE, &impl->blobs), "dbi_open");
-    mdb_check(mdb_dbi_open(txn, "meta", MDB_CREATE, &impl->meta), "dbi_open");
+    // The main database holds nothing but the two names created here, and
+    // its flags are never set: for a sound index mdb_dbi_open cannot return
+    // these two codes. Elsewhere MDB_INCOMPATIBLE is a caller's error.
+    const auto open_dbi = [&](const char *name, MDB_dbi *dbi) {
+      const int res = mdb_dbi_open(txn, name, MDB_CREATE, dbi);
+      if (res == MDB_INCOMPATIBLE || res == MDB_PAGE_FULL) {
+        throw CorruptError(std::string("dbi_open: ") + mdb_strerror(res));
+      }
+      mdb_check(res, "dbi_open");
+    };
+    open_dbi("blobs", &impl->blobs);
+    open_dbi("meta", &impl->meta);
     impl->check_format(txn);
     gen = impl->read_gen(txn);
   } catch (...) {
     mdb_txn_abort(txn);
     throw;
   }
-  mdb_check(mdb_txn_commit(txn), "txn_commit");
+  impl->check_flush(mdb_txn_commit(txn), "txn_commit");
 
-  impl->dir_fd = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (impl->dir_fd < 0) {
-    sys_err("open " + dir);
-  }
   const std::string lock = dir + "/lock";
   impl->lock_fd = open_file(lock, O_RDWR | O_CREAT | O_CLOEXEC);
   if (impl->lock_fd < 0) {
@@ -757,6 +883,7 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
 auto PackCas::put(std::string_view data) -> std::string {
   std::string hash = blake3_hash(data);
   auto &impl = *impl_;
+  impl.check_writable();
   if (impl.wtxn == nullptr) {
     impl.begin_batch();
   } else if (impl.batch_txn() == nullptr) {
@@ -852,6 +979,7 @@ auto PackCas::has(std::string_view hash) -> bool {
 }
 
 void PackCas::sync() {
+  impl_->check_writable();
   if (impl_->wtxn != nullptr) {
     impl_->commit_batch(true);
   }
@@ -864,6 +992,18 @@ void PackCas::commit() {
 }
 
 void PackCas::check_live() const { impl_->check_live(); }
+
+void PackCas::abort() noexcept {
+  if (impl_->batch_txn() != nullptr) {
+    impl_->abort_batch();
+  }
+}
+
+auto PackCas::in_batch() const -> bool { return impl_->batch_txn() != nullptr; }
+
+void PackCas::keep_batch() { impl_->callers_batch = true; }
+
+auto PackCas::poison() noexcept -> int { return impl_->poison(); }
 
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }
 
@@ -933,11 +1073,11 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live,
                 "mdb_put");
     }
     impl.write_gen(txn.get(), gen + 1);
-    txn.commit();
+    impl.check_flush(txn.commit(), "txn_commit");
     // the index names the new pack now: a failed flush must not remove it
     close(new_fd);
     new_fd = -1;
-    mdb_check(mdb_env_sync(impl.env, 1), "env_sync");
+    impl.check_flush(mdb_env_sync(impl.env, 1), "env_sync");
 
     unlinkat(impl.dir_fd, Impl::pack_name(gen).c_str(), 0);
     impl.mapping_for(gen + 1, true);
@@ -964,13 +1104,14 @@ void PackCas::meta_put(
     return;
   }
   auto &impl = *impl_;
+  impl.check_writable();
   WriteTxn txn(impl.env, impl.batch_txn());
   for (const auto &[key, val] : records) {
     MDB_val mkey = to_val(key);
     MDB_val mval = to_val(val);
     mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
   }
-  txn.commit();
+  impl.check_flush(txn.commit(), "txn_commit");
 }
 
 auto PackCas::meta_get(std::string_view key, std::string &out) -> bool {
@@ -996,6 +1137,7 @@ void PackCas::meta_del(const std::vector<std::string> &keys) {
     return;
   }
   auto &impl = *impl_;
+  impl.check_writable();
   WriteTxn txn(impl.env, impl.batch_txn());
   for (const auto &key : keys) {
     MDB_val mkey = to_val(key);
@@ -1004,7 +1146,7 @@ void PackCas::meta_del(const std::vector<std::string> &keys) {
       mdb_check(res, "mdb_del meta");
     }
   }
-  txn.commit();
+  impl.check_flush(txn.commit(), "txn_commit");
 }
 
 void PackCas::meta_scan(

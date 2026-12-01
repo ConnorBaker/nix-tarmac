@@ -56,6 +56,18 @@ public:
   // ends the batch like sync() without forcing the index's meta page to
   // disk: a system crash may undo the batch, it cannot tear it
   void commit();
+  // drops the batch this thread has open, if any: its blobs, its records
+  // and the writer lock. For a write that failed part way.
+  void abort() noexcept;
+  // whether this thread has a batch open
+  [[nodiscard]] auto in_batch() const -> bool;
+  // the open batch is left open by a pack flush that fails, for a
+  // later sync() to commit, where any other batch is dropped
+  void keep_batch();
+  // marks the cache: the next open() of its directory resets it. Returns
+  // 0, or the errno of a call that failed: the mark's creation, after
+  // which there is no mark, or one of its two flushes
+  [[nodiscard]] auto poison() noexcept -> int;
 
   auto pack_size() -> uint64_t;
   // rewrites the pack with the blobs `live` accepts. mark, if given, runs
@@ -83,6 +95,32 @@ private:
   static void open_once(const std::string &dir, Impl *impl);
   explicit PackCas(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
+};
+
+// Made while this thread has no batch open: drops the batch the thread
+// has open when the scope is left, so a write that failed part way does
+// not keep the writer until this process commits again or exits. Made
+// while it has one: that batch is the caller's, the guard drops nothing
+// when the scope is left, and a failed pack flush leaves that batch open.
+class BatchGuard {
+public:
+  explicit BatchGuard(PackCas &cas) : cas_(cas.in_batch() ? nullptr : &cas) {
+    if (cas_ == nullptr) {
+      cas.keep_batch();
+    }
+  }
+  ~BatchGuard() {
+    if (cas_ != nullptr) {
+      cas_->abort();
+    }
+  }
+  BatchGuard(const BatchGuard &) = delete;
+  BatchGuard(BatchGuard &&) = delete;
+  auto operator=(const BatchGuard &) -> BatchGuard & = delete;
+  auto operator=(BatchGuard &&) -> BatchGuard & = delete;
+
+private:
+  PackCas *cas_;
 };
 
 #endif
