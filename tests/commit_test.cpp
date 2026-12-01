@@ -53,11 +53,18 @@ int main(int argc, char **argv) {
   store.commit();
   store.commit(); // no batch is open: nothing to do
 #ifdef __linux__
-  // the pack is synced before the index flush that names its bytes, and
-  // the index is flushed once: the touch joined the batch, none is forced
-  assert(pack_syncs == pack + 1);
-  assert(pack_syncs_at_flush == pack + 1);
-  assert(index_flushes == index + 1);
+  if (access("/proc/sys/kernel/random/boot_id", R_OK) == 0) {
+    // with a boot identity the commit waits for no disk, after the marker
+    // that names the boot: neither pack nor index is flushed (marker_test)
+    assert(pack_syncs == pack);
+    assert(index_flushes == index);
+  } else {
+    // the pack is synced before the index flush that names its bytes, and
+    // the index is flushed once: the touch joined the batch, none is forced
+    assert(pack_syncs == pack + 1);
+    assert(pack_syncs_at_flush == pack + 1);
+    assert(index_flushes == index + 1);
+  }
 #endif
   assert(store.roots_info().at(0).last_access != 0);
   const int lock = open((dir + "/lock").c_str(), O_RDWR);

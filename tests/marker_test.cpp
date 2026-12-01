@@ -144,6 +144,11 @@ void order(const std::string &dir) {
   logging = true;
   cas->sync();
   logging = false;
+  // the handle's first commit that is not marked fsyncs its directory once,
+  // before the pack's fdatasync (pack_cas.cpp sync_dir); the rest is as
+  // without it: pack, index, then the marker's removal
+  assert(calls.starts_with("d"));
+  calls.erase(0, 1);
   const size_t unmark = calls.find('u');
   assert(calls.starts_with("sm") && unmark != std::string::npos &&
          calls.find_first_not_of('m', 1) == unmark && calls.substr(unmark) == "ud");
@@ -197,7 +202,9 @@ void unknown_boot(const std::string &dir) {
     logging = true;
     cas->commit();
     logging = false;
-    assert(calls.starts_with("sm") &&
+    // the handle's first commit: its directory's fsync comes first, as in
+    // order()
+    assert(calls.starts_with("dsm") &&
            !std::filesystem::exists(fresh + "/unsynced"));
   }
   hide_boot = false;
