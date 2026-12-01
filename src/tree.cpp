@@ -543,9 +543,11 @@ void TreeStore::flush_touches() {
     const std::scoped_lock lock(touch_mutex_);
     batch.swap(pending_touch_);
   }
+  std::vector<std::pair<std::string, std::string>> records;
   for (const auto &[key, stamp] : batch) {
-    cas_->meta_put(key, be64(stamp));
+    records.emplace_back(key, be64(stamp));
   }
+  cas_->meta_put(records);
 }
 
 auto TreeStore::expire_roots(std::string_view prefix, uint64_t now,
@@ -560,10 +562,8 @@ auto TreeStore::expire_roots(std::string_view prefix, uint64_t now,
                     }
                     return true;
                   });
-  for (const auto &key : expired) {
-    if (remove) {
-      cas_->meta_del(key);
-    }
+  if (remove) {
+    cas_->meta_del(expired);
   }
   return expired.size();
 }
@@ -612,13 +612,11 @@ void TreeStore::maybeGc() {
       try {
         mark_live(root, live);
       } catch (const std::exception &) {
-        broken.push_back(root);
+        broken.emplace_back(key);
       }
       return true;
     });
-    for (const auto &root : broken) {
-      cas_->meta_del("R" + root);
-    }
+    cas_->meta_del(broken);
     cas_->meta_scan("B", [&](std::string_view key, std::string_view) -> bool {
       live.insert(std::string(key.substr(1)));
       return true;
