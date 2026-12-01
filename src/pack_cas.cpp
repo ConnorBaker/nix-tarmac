@@ -577,6 +577,7 @@ struct PackCas::Impl {
     const int synced = durable ? mdb_env_sync(env, 1) : 0;
     unlock_writer();
     check_flush(synced, "env_sync");
+    check_live();
   }
 
   // The result of a commit or of mdb_env_sync. A positive one is taken as
@@ -1112,6 +1113,9 @@ void PackCas::meta_put(
     mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
   }
   impl.check_flush(txn.commit(), "txn_commit");
+  if (impl.batch_txn() == nullptr) {
+    impl.check_live();
+  }
 }
 
 auto PackCas::meta_get(std::string_view key, std::string &out) -> bool {
@@ -1147,6 +1151,9 @@ void PackCas::meta_del(const std::vector<std::string> &keys) {
     }
   }
   impl.check_flush(txn.commit(), "txn_commit");
+  if (impl.batch_txn() == nullptr) {
+    impl.check_live();
+  }
 }
 
 void PackCas::meta_scan(
