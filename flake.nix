@@ -74,7 +74,7 @@
           inherit (scope) fetch-tree eval-store;
           # a local HTTP server in the build sandbox
           inherit (scope) fetch-error;
-          inherit (scope) after-reset;
+          inherit (scope) after-reset c-api-after-reset;
         }
       );
 

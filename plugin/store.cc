@@ -470,6 +470,10 @@ struct TarmacStore : nix::Store {
         break;
       }
     }
+    if (res) {
+      state->store.cas().check_live();
+      tookPath();
+    }
     return res;
   }
 
