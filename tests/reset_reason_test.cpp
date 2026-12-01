@@ -1,7 +1,8 @@
 // A reset says why, once: one line on stderr and the same in the system
-// log, naming the cache and the reason poison() was given. The system log
-// is checked on Linux only, where its calls are interposed under glibc's
-// names for them.
+// log, naming the cache and the reason the last poison() was given, at
+// most 4096 bytes of it. A poison() that fails says so in the system log.
+// The system log is checked on Linux only, where its calls are interposed
+// under glibc's names for them.
 #include "test_tmp.hpp"
 
 #include "pack_cas.hpp"
@@ -9,10 +10,12 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <string>
 
@@ -20,6 +23,8 @@
 static std::string logged;
 
 #ifdef __linux__
+#include <sys/syscall.h>
+
 static void log_message(const char *format, va_list args) {
   char *message = nullptr;
   if (vasprintf(&message, format, args) >= 0) {
@@ -47,6 +52,17 @@ extern "C" __attribute__((visibility("default"))) void
 __vsyslog_chk(int /*priority*/, int /*flag*/, const char *format,
               va_list args) {
   log_message(format, args);
+}
+
+// the next fsync fails with EIO
+static bool fail_flush = false;
+extern "C" __attribute__((visibility("default"))) int fsync(int fd) {
+  if (fail_flush) {
+    fail_flush = false;
+    errno = EIO;
+    return -1;
+  }
+  return static_cast<int>(syscall(SYS_fsync, fd));
 }
 #endif
 
@@ -77,16 +93,19 @@ auto open_says(const std::string &cache, const std::string &out)
   return text.str();
 }
 
-void says_why(const std::string &dir, const std::string &why,
+// the cache is poisoned with each of `whys` in turn
+void says_why(const std::string &dir, std::initializer_list<std::string> whys,
               const std::string &reason) {
   const std::string cache = dir + "/cache";
+  logged.clear();
   {
     auto cas = PackCas::open(cache);
     (void)cas->put("lost to the reset");
     cas->sync();
-    check(cas->poison(why) == 0, "no mark");
+    for (const auto &why : whys) {
+      check(cas->poison(why) == 0, "no mark");
+    }
   }
-  logged.clear();
   const std::string line =
       "nix-tarmac: resetting the cache " + cache + ": " + reason + "\n";
   const std::string said = open_says(cache, dir + "/stderr");
@@ -107,9 +126,23 @@ int main(int argc, char **argv) {
   const std::string dir =
       argc > 1 ? argv[1] : make_test_dir("packcas-reset-reason-test");
   alarm(60);
-  says_why(dir, "pack truncated",
-           "the cache is marked for a reset: pack truncated");
-  says_why(dir, "", "the cache is marked for a reset");
+  const std::string marked = "the cache is marked for a reset";
+  says_why(dir, {"pack truncated"}, marked + ": pack truncated");
+  says_why(dir, {"a longer first reason", "second"}, marked + ": second");
+  says_why(dir, {std::string(5000, 'x')},
+           marked + ": " + std::string(4096, 'x'));
+  says_why(dir, {""}, marked);
+#ifdef __linux__
+  {
+    auto cas = PackCas::open(dir + "/unflushed");
+    logged.clear();
+    fail_flush = true;
+    check(cas->poison("why") == EIO && !fail_flush, "no failed flush");
+    check(logged == "nix-tarmac: poisoning the cache " + dir +
+                        "/unflushed failed: Input/output error\n",
+          "the system log got: " + logged);
+  }
+#endif
   printf("reset reason ok\n");
   return 0;
 }

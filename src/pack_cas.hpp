@@ -67,9 +67,9 @@ public:
   // later sync() to commit, where any other batch is dropped
   void keep_batch();
   // marks the cache: the next open() of its directory resets it and says
-  // `why`. Returns 0, or the errno of a call that failed: the mark's
-  // creation, after which there is no mark, its write or one of its two
-  // flushes
+  // the last call's `why`. Returns 0, or the errno of a call that failed,
+  // which it also writes to the system log: the mark's creation, after
+  // which there is no mark, its write or one of its two flushes
   [[nodiscard]] auto poison(std::string_view why) noexcept -> int;
 
   auto pack_size() -> uint64_t;

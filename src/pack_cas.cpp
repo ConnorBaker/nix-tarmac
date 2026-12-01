@@ -67,6 +67,8 @@ constexpr auto kLockPoll = std::chrono::milliseconds(50);
 // a compaction can retire a generation between index lookup and mapping
 constexpr int kMaxGenerationRetries = 8;
 constexpr size_t kMinCompressSize = 64;
+// the most of a poison's reason a reset reads and reports; not measured
+constexpr size_t kPoisonReasonMax = 4096;
 constexpr std::string_view kPackPrefix = "pack.";
 // mismatch wipes the cache; bump when IndexEntry or the pack encoding changes
 constexpr std::string_view kFormat = "2";
@@ -803,17 +805,25 @@ struct PackCas::Impl {
     closedir(entries);
   }
 
-  // The file's name is the mark. Each call appends `why` as a line in one
-  // write, so two callers' lines do not mix; the reset reports the first.
-  // It is created through the descriptor, so a handle of a cache that a
-  // reset removed cannot mark the new one, and the file and then the
-  // directory are flushed, as fsync(2) asks for a new name. Returns 0, or
-  // the errno of one of the four calls that failed.
+  // The file's name is the mark. Each call writes `why` and a newline at
+  // its start in one write, so its first line is the last call's reason,
+  // which the reset reports. It is created through the descriptor, so a
+  // handle of a cache that a reset removed cannot mark the new one, and
+  // the file and then the directory are flushed, as fsync(2) asks for a
+  // new name. Returns 0, or the errno of one of the four calls that
+  // failed, which also goes to the system log.
   [[nodiscard]] auto poison(std::string_view why) const noexcept -> int {
-    const int fd =
-        open_at(dir_fd, "poison", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC);
+    const auto said = [this](int err) {
+      if (err != 0) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): it is variadic
+        syslog(LOG_WARNING, "nix-tarmac: poisoning the cache %s failed: %s",
+               dir.c_str(), strerror(err));
+      }
+      return err;
+    };
+    const int fd = open_at(dir_fd, "poison", O_WRONLY | O_CREAT | O_CLOEXEC);
     if (fd < 0) {
-      return errno;
+      return said(errno);
     }
     char newline = '\n';
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): writev reads it
@@ -824,7 +834,7 @@ struct PackCas::Impl {
     const int file = fsync(fd) < 0 ? errno : wrote;
     close(fd);
     const int name = fsync(dir_fd) < 0 ? errno : 0;
-    return file != 0 ? file : name;
+    return said(file != 0 ? file : name);
   }
 };
 
@@ -912,12 +922,9 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
     std::string why;
     if (const int fd = open_at(impl->dir_fd, "poison", O_RDONLY | O_CLOEXEC);
         fd >= 0) {
-      struct stat mark {};
-      if (fstat(fd, &mark) == 0) {
-        why.resize(static_cast<size_t>(mark.st_size));
-        const ssize_t got = read(fd, why.data(), why.size());
-        why.resize(got > 0 ? static_cast<size_t>(got) : 0);
-      }
+      why.resize(kPoisonReasonMax);
+      const ssize_t got = read(fd, why.data(), why.size());
+      why.resize(got > 0 ? static_cast<size_t>(got) : 0);
       close(fd);
     }
     why = why.substr(0, why.find('\n'));
