@@ -581,17 +581,12 @@ struct PackCas::Impl {
   }
 
   // fsync(2): a file's own sync need not put its directory entry on disk.
-  // Runs before the pack's data_sync, whose barrier on macOS then covers it
+  // Runs before the pack's data_sync, whose barrier on macOS then covers it.
+  // Through dir_fd, the directory the packs are opened in: after a reset
+  // dir names another cache's directory
   void sync_dir() const {
-    const int dir_fd = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir_fd < 0) {
-      sys_err("open " + dir);
-    }
-    const int res = fsync(dir_fd);
-    const int err = errno;
-    close(dir_fd);
-    if (res < 0) {
-      throw std::system_error(err, std::generic_category(), "fsync " + dir);
+    if (fsync(dir_fd) < 0) {
+      sys_err("fsync " + dir);
     }
   }
 
