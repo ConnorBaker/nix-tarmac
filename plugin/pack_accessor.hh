@@ -86,10 +86,10 @@ public:
       throw nix::Error("path '%s' is not a directory", path);
     }
     DirEntries res;
-    for (auto &child : healing([&]() -> std::vector<TreeEntry> {
+    for (const auto &child : healing([&]() -> std::vector<TreeEntry> {
            return store_->readTree(entry->id);
          })) {
-      res.emplace(nix_compat::dirEntryName(std::move(child.name)),
+      res.emplace(nix_compat::dirEntryName(child.name),
                   tarmac_entry_type(child.type));
     }
     return res;

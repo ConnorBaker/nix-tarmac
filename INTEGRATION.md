@@ -1,54 +1,89 @@
 # The `integration` branch
 
-This branch is upstream `main` (Mic92/nix-tarmac) with this fork's topic branches merged into it, one `git merge --no-ff` per branch, in the order below. It is what the farm builds and runs; it is not meant to go upstream as a whole. Each topic branch is its own unit and goes upstream (or not) on its own.
+This branch is upstream `main` (Mic92/nix-tarmac) with this fork's open draft pull requests merged into it, one `git merge --no-ff` per head, in the order below, then the follow-up drafts that restore behaviour the earlier integration had. It is what the farm builds and runs; it is not meant to go upstream as a whole. Each draft goes upstream on its own.
 
-Each topic branch is a linear stack of commits on upstream `main`, or on the topic it depends on ("Stacked on"). A topic that depends on two or more topics sits on a merge of them; the reason is in the table. When two independent topics touch the same lines, the integration merge of the later one resolves it, and that merge commit's message names the files.
+A stacked draft is merged once, at the top of its stack; the drafts it carries are named in "Carries". When two drafts touch the same lines, the merge of the later one resolves it, and that merge commit's message names the files.
 
-`integ/<name>`: the integration copy of a change that also exists as an upstream pull request or upstream commit in another form (rebased, reworded, or merged upstream after this base). The pull request branch keeps its own name and is not changed by this branch.
+Base `main` commit: `7b58282f9b0d382598b5beddea7325a8fa4fb663`
 
-Coverage: each topic branch below was built alone, x86_64-linux only, as `checks.x86_64-linux.tests`, and passed. That is all that was run per topic. The full check set (all systems, VM tests, clang-tidy) gates this integration branch, not each topic alone; run it on a topic before that topic goes upstream.
+## Merged drafts
 
+| Merge order | Branch | Head sha merged | Draft | Carries | Description |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `clear-dead-readers` | `2d27a4f4c5560f84c221e12479cfcd8e820d3640` | #31 |  | pack_cas: clear dead readers' slots before each write txn |
+| 2 | `is-derivation-file-name` | `d399cd6a11269f54f82416679ca081dd8c37f6c4` | #39 |  | store: check a derivation file name without nix::isDerivation |
+| 3 | `open-rereads-generation-under-flock` | `e8a1a51c95a937d39b6411d01da0cd1cf8e9e63e` | #40 |  | pack_cas: read the live generation under the writer flock |
+| 4 | `crash-test-kill-after-logged-batches` | `11f0cac4ca41720fb43326f2a78d294cfb259a4d` | #41 |  | tests/crash_test: kill crash_recovery's writers after logged batches |
+| 5 | `tests-compare-bytes-read-back` | `d37e48e4e4f369d3d07bbdd63c4148a29723caca` | #42 |  | tests: compare blobs read back with the bytes stored, not their presence |
+| 6 | `flake-lock-nixpkgs-89db5ee` | `6a44ecab5a194089ed1c328e01d1940fdc2ef091` | #43 |  | flake.lock: bump nixpkgs to 89db5ee, which packages Nix 2.36 |
+| 7 | `compact-keeps-new-pack` | `9ef3ab2a948329d69b56b7e452f100070f1afdee` | #44 |  | pack_cas: keep the new pack when compact()'s flush fails after commit |
+| 8 | `store-key-resolved-path` | `cd51176529f0786947e70cea7ab89c4d334c74df` | #45 |  | plugin: key the per-directory store on the resolved path |
+| 9 | `gc-keep-set-under-lock` | `8eb5edc6b9d4d54a62fe60c9ae6672517ac010c9` | #46 |  | gc: decide the keep-set under the writer lock |
+| 10 | `dir-fsync-before-index` | `13d442fa94f734b17d618f980ec5dddf5f20a5e3` | #47 |  | pack_cas: fsync the directory before an index names a new pack |
+| 11 | `root-records-one-transaction` | `3ec6944489800491341b233131f70195f0188458` | #49 |  | tree: write root records a transaction at a time, not a root at a time |
+| 12 | `index-data-file-cloexec` | `338f889c3eb04352262ff5e19ccc50134e9c66b0` | #50 |  | pack_cas: set close-on-exec on the index's data file |
+| 13 | `model-test-no-sync-wait` | `a99f6805ff426b02d4d462fd9a30744763f14ffd` | #51 |  | tests/model_test: stop waiting for syncs nothing here can observe |
+| 14 | `nix-filename-dir-entries` | `20975539ace81110638e76a7633311208357ed1f` | #52 |  | plugin: name directory entries with nix::Filename where Nix does |
+| 15 | `tree/root-committed-pieces` | `7cc855c2a98f4b1c78d6b27bd458bcd906e9c45f` | #61 |  | tree: root each committed piece of a large ingest |
+| 16 | `tests-watchdog-budget` | `1738f34f41580ddefc76c737c26ab1d83723c956` | #65 |  | tests: end a test after 3400 s of running time, under a watchdog |
+| 17 | `tests/count-eval-store-index-flushes` | `88cf8ba9166ca1c42d04674bb9a94c7e82b07a82` | #59 | #55, #57 | tests: count the index flushes of an eval-store write |
+| 18 | `fetch-download-archive-to-file` | `ce4a394bb17f789fc16ad40e68e13f1c260d1795` | #68 | #48 | tarmac: write a tarball download to a file before ingesting it |
+| 19 | `pack-cas/stale-handle-says-replaced` | `d348870c17cefa8ae8f4ffc38aecf896e09c74b4` | #62 |  | pack_cas: say that the cache was replaced where a stale handle fails |
+| 20 | `poison-cache-on-index-flush-failure` | `481345172bf0d9c17740adba13ae6ee978be845b` | #64 | #44, #53, #54, #60, #63 | pack_cas: poison the cache when an index flush fails |
+| 21 | `pack-cas-refuse-replaced-cache` | `8523eb3297a3efedef9ea087fc2383eb652d19b2` | #66 | #62 | Refuse writes and valid lookups in a cache a reset replaced |
+| 22 | `store-fail-at-exit-after-reset` | `999adaf4baa33a4217a1efbbbe4891f46baa3e03` | #67 | #62 | store: fail at exit when a reset replaced the cache a path came from |
+| 23 | `store-boot-marker-unsynced-eval-commits` | `dd7128ec1546b050b8afe7b0a9d0eaf4ca00e332` | #69 | #53, #54, #63 | an eval-only cache commits without a sync, after a marker naming the boot |
 
-Base `main` commit: `8ae9fd6b69568abd4bf3a060e04f3b5fc8493a33`
+#57 and #69 both add `PackCas::commit()`. Merge 23, then G8, keep both: on a system with a boot identity a commit takes #69's path (the marker, no wait for the disk), and without one it takes #57's (the pack synced, the index's meta page not). That choice is G9(c). The union also has these changes, which no single draft has: (a) a failed directory sync or marker write ends the batch the way a failed pack sync does; (b) `commit()` refuses writes on a poisoned handle the way `sync()` does; (d) the directory is synced through the descriptor the packs are opened by, not by path; (e) commit_test runs with and without a boot id; (f) marker_test allows the directory sync before a handle's first unmarked commit; (g) a commit reports a failed flush before a replaced cache. They are offered as follow-up G9 once the drafts they join have landed.
 
-## Merged branches
+## Merged follow-ups
 
-| Merge order | Branch | Head sha merged | Stacked on | Why stacked | Description | Upstream PR |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | `gc-test-root-stamps` | `bddd1ba4a4ebc5bf249ce7fa58a1dce4a4738cfb` |  |  | gc_test ages roots by their stamps instead of a sleep (first commit of PR 33; not the nometasync change of that PR) | PR 33 (open; its second commit, the nometasync change, is not integrated) |
-| 2 | `eval-store-unsynced-commits` | `13faa46744bea4f64dae851178c1eac83eeed5ab` | `clear-dead-readers` | its crash_test changes the dead-reader batches | Eval-store writes commit without syncing; an unsynced marker plus MDB_NOMETASYNC for commits outside a batch (stage 1) |  |
-| 3 | `crash-test-torn-line` | `31c2c0125ea5d3b0ffc3f26f8aada59d0ab18e05` |  |  | crash_test cuts the log back to whole lines after each kill. Merged as the PR head; the PR head also adds `#include <fstream>`, which integration already has from eval-store-unsynced-commits, so the merge drops that line | PR 34 (open) |
-| 4 | `restore-path-sink` | `4c07a0e69779b70297fcf2cb2d219d41a8121ce3` |  |  | Restore dumps through Nix's restorePath when it has one (the PR head; integration's copy differs only in context) | PR 35 (open) |
-| 5 | `open-generation-under-flock` | `1138f9214ac4f19faa73b93aa1b98f6a7a864c51` | `eval-store-unsynced-commits` |  | Read the live generation under the writer flock (open vs compaction race) |  |
-| 6 | `reset-keeps-writer-lock` | `ca65616018a0d93561d09794485aae654eb0f95b` | `open-generation-under-flock` |  | Keep the writer lock's exclusion across a cache reset |  |
-| 7 | `reset-only-for-corruption` | `bf52bfbf895cff8ebbd4d9af39d6fa27db37402e` | `reset-keeps-writer-lock` |  | Reset the cache only for corruption, and say why |  |
-| 8 | `one-store-per-cache` | `c730b0ebadd0e2ff29e26ac4e7ba72918e896182` | `reset-only-for-corruption` | its crash_test calls poison(reason) from reset-only-for-corruption (does not build without it) | One store per cache in a process, whatever its spelling |  |
-| 9 | `test-watchdog` | `f45f016cc7fa4b97446dd682f5358385901a68cd` |  |  | Fail a test that hangs, counting only time it could run |  |
-| 10 | `model-test-skip-syncs` | `a66aaf0a4d948e9ddaa2753e54f835b713b2f8db` | `test-watchdog` |  | model_test stops waiting for syncs nothing there can observe |  |
-| 11 | `nixpkgs-builds-nix-master` | `2be12d931498c2893f90b6c7c8a8880fcfc97a49` |  |  | flake.lock: nixpkgs that builds Nix master |  |
-| 12 | `crash-test-pack-before-index` | `00dd752a634a235a660f9fe2c2d04e3bd32054bd` | `one-store-per-cache` |  | crash_test requires the pack on disk before the index names it |  |
-| 13 | `compact-dir-fsync` | `bc9701f7e3b24bd9e48b0a73f3a1c304d0e6d9dc` | `crash-test-pack-before-index` |  | fsync the directory before an unmarked commit names a new pack |  |
-| 14 | `crash-test-clang` | `8547135831cb09b5df92ed8a9f80a0263f2573fb` | `one-store-per-cache` | reset-only-for-corruption: the syslog capture serves that topic's open_errors_keep_cache test; one-store-per-cache: the Clang check sits beside its one-cache check | crash_test captures Clang's __vsyslog_chk; a flake check of the tests built with Clang |  |
-| 15 | `compact-flush-failure` | `7c9c34feca9b46e1824c8a95f16d5368e65f7380` | `compact-dir-fsync` | reset-only-for-corruption: poison() takes the reason added there; compact-dir-fsync: changes the compact() lines added there | Keep a poison through a crash; keep the compacted pack and reset when the index flush fails after the commit |  |
-| 16 | `poison-on-flush-failure` | `6b8f12c54f43c7d450fc550cbf3df1a4e51a880c` | `compact-flush-failure` |  | Poison the cache when an index or pack flush fails |  |
-| 17 | `refuse-replaced-cache` | `cf89aecf27c3814274cfe78ccde854435cd13243` | `one-store-per-cache` | changes the reset and Ctx code of one-store-per-cache | Refuse writes and validity answers from a cache a reset replaced, with its C API test |  |
-| 18 | `crash-recovery-kill-after-batches` | `3bd7887b0cb13cff4a1c7c7e80e715b685ff5aa4` | `eval-store-unsynced-commits`, `crash-test-torn-line` | eval-store-unsynced-commits: the crash_recovery harness it changes; crash-test-torn-line: the log-cutting loop it changes (does not build without it) | crash_recovery kills its writers after their committed batches |  |
-| 19 | `crash-recovery-check-content` | `e5d4b18f3e7332c515bf5749c07b8686d9ff62d6` | `eval-store-unsynced-commits` |  | crash_recovery checks recovered blobs against their hashes |  |
-| 20 | `tests-compare-read-bytes` | `5efb60fe0c1b3a77c0da47583d768bd67e267d97` | `refuse-replaced-cache` |  | Tests compare blobs read back with the bytes stored |  |
-| 21 | `exit-fails-after-reset` | `14ee0425ed8fccf3000274203159492f9a76bb9f` | `refuse-replaced-cache` |  | Fail at exit when a reset replaced the cache a path came from |  |
-| 22 | `cloexec-cache-fds` | `885bd52f685fa67dc8d0360c7000c21e822787a8` | `compact-dir-fsync`, `refuse-replaced-cache` | sets close-on-exec on descriptors opened by code of each of the three | Close-on-exec on every fd a cache holds |  |
-| 23 | `is-derivation-file-name` | `af8cbb3466fad8fea0ad0a67be2c4286e5f7fd51` |  |  | addToStoreFromDump checks the name's .drv suffix itself: NixOS/nix renamed nix::isDerivation(std::string_view) to isDerivationFileName without a version bump |  |
-| 24 | `fetch-error` | `8cb49d4190b611394e3a26819197af6f696de28f` | `integration` at `e501b55` | does not apply to `main`: on `main` (`git merge-tree --merge-base=e501b55 8ae9fd6 8cb49d4`) it conflicts in flake.nix and packages.nix, and its check is registered beside integration-only checks (one-cache, after-reset, c-api-after-reset) | A failed tarball download reports the download's error (the exception from the Source), not libarchive's "Truncated tar archive"; with its fetch-error check. Its commits sit on this branch at `e501b55`, not on `main`; they change no file that this branch changes between `e501b55` and its merge |  |
-| 25 | `filename-entries` | `dc58b395ce5ab97407a44fcfb9778d5845166093` |  |  | readTree refuses a tree entry name that is not one file name (empty, `.`, `..`, or containing `/` or NUL) as a corrupt tree object; the plugin keys directory entries by nix::Filename where Nix does (NixOS/nix 7569dc8726, no version bump; the key type is detected) |  |
-| 26 | `nix-git-re2c` | `7cee167317439de065ab57a948b972b81d1fbbe3` |  |  | The Nix that plugin-git carries (passthru.nix) gets re2c added to nix-expr's native build inputs, beside the flex the pinned nixpkgs gives it. With a nix-git.json before Nix 15e1eb4b54 (the current pin, 48c45c9e) nix-expr lexes with flex and re2c goes unused; at or after it, nix-expr needs re2c and would otherwise fail to configure. nixpkgs dfd52640f0b8 (master, not yet in nixpkgs-unstable) picks one by version; drop this once the nixpkgs input has it |  |
-| 27 | `fetch-tree-git` | `e47d704d749d199732cf4cb6d5126cf8c3bb3f8b` | `integration` at `5e39384` | the Linux runtime checks block, filename-entries (the API it exercises) and nix-git-re2c (the Nix it runs) | Flake check fetch-tree-git: plugin-git under its own Nix (doCheck off) fetches a tarball cold and warm; each run's narHash, the store path the tree is copied to, and a recursive builtins.readDir listing (every entry's name and type, every directory listed) must equal the builtin fetcher's. It exercises readDirectory's nix::Filename branch only with a nix-git.json at or after NixOS/nix 7569dc8726; at the current pin (48c45c9e) it exercises the std::string branch |  |
+Each follow-up is a draft stacked on the draft named, restoring behaviour the earlier integration had.
 
-Already merged before the first row (by the merges at the start of this branch): `query-valid-paths` (`4c75afafc4`), `clear-dead-readers` (`88847c4228`).
+| Merge order | Branch | Head sha merged | Follow-up | Stacked on | Description |
+| --- | --- | --- | --- | --- | --- |
+| 24 | `store-refuse-hash-part-after-reset` | `39e66fbe4e1dd6f60ae6a4de665b79fe5ed525fd` | G1 (#71) | #66 | a lookup by hash part refuses a path of a replaced cache; C API check |
+| 25 | `tests-pack-fdatasynced-before-index` | `c831d0b6c59d2eccc31c8620b13bf864fbe5ce13` | G3 (#73) | #47 | test: the pack is on disk before an index names it |
+| 26 | `pack-cas-keep-cache-other-lmdb-build` | `07af9e33fb1f83393a717c27e35c15b881359335` | G4 (#70) | #54 | an index written by another LMDB build keeps the cache and names the remedy |
+| 27 | `one-cache-check-symlinked-reset` | `26d22389cc324ebc09f6b38bc9cbb82d418631b0` | G6 (#72) | #45 | one-cache: a symlinked cache reset during the run |
+| 28 | - | `69dfff33bdcb79d1f58d5bb5cf2f2c6bcee297ab` | G2 (first tip) | #64 | a reset says why; superseded by merges 32 and 38 |
+| 29 | - | `18cab94d1ff6f66b4fb803f034c09b2f0dfc5083` | G8 (first tip) | #69 | every cache commits without a sync behind the boot marker; superseded by merge 39 |
+| 30 | `readme-one-handle-per-cache` | `00efd15ea598eac774c16a2ac77c1bba0c88ac92` | G11 (#75) | #45 | README: when two paths to a cache share one handle |
+| 31 | `tests-cloexec-after-compaction` | `8b3567579fe4f7409393341a865d3982151ba0a9` | G14 (#74) | #50 | cloexec_test probes once a compaction has mapped its pack |
+| 32 | - | `b89bb41b64612b3fb78f5bffdb04de70263d5c38` | G2 (second tip) | #64 | superseded by merge 38 |
+| 33 | `store-keep-failing-status-at-exit` | `1bf2ae2a66f66b5039896ad8bcca155d87e4a748` | G5 (#76) | merge of #71 into #67 | the exit check keeps a failing process's status |
+| 34 | - | `fb0e5353579ce7254b42ff0e67a73ba163873319` | G10 (first tip) | #63 | superseded by merge 37 |
+| 35 | - | `ff8dd713b203b21eea5c157471b17d36ddfe3584` | G9(e), G9(f) | - | test glue: commit_test and marker_test count as the union commits |
+| 36 | `tests-eval-store-count-under-boot-marker` | `d98cf516be5e7f3427906c1711c90af330afc114` | G16 (#78) | merge of #69 into #59 | eval-store counts no index flush per object behind the boot marker |
+| 37 | `pack-cas-open-symlinked-cache-dir` | `94959536cd5a701deb88776429b9507c9d06ad00` | G10 (#77) | #63 | open() opens the directory a symlinked cache path names, retrying the resolve while a reset races it |
+| 38 | `pack-cas-say-why-reset-drops-cache` | `3984f139c6d72eed701f147508cd16aaffe5ad59` | G2 (#79) | #64 | a reset says why, on stderr and in the system log; a failed poison step is logged; the `tests-clang` check |
+| 39 | `store-commit-without-sync-every-cache` | `20ef6acb29a7af432380829bd80ee9ce58013fb9` | G8 (#80) | #69 | every cache commits without a sync behind the boot marker |
+| 40 | - | `1bb5597caebfc33c4b45d8257048917b01ef192f` | G9(e) | - | test glue: commit_test hides the boot id to run #57's count |
+| 41 | - | `c981b8819f02c4b7c1f7c2783d4deb3eb1374b80` | - | - | tests-clang builds with Clang 22 (llvmPackages_22), as the earlier integration's check did |
+| 42 | `store-sync-marker-on-close` | `8a811823701a5764f113a57d20f2e9a496a882e1` | G17 (#81) | #80 | a sync() without a batch, and every close, syncs and removes a marker of this boot that a killed writer left |
 
+Rows 35, 40 and 41 are commits of the union, not merges. So is `78733c242552e4ecf8c03069af6f8c1ce5e6ca57`, G9(d), made after merge 23. G9(a), (b), (c) and (g) are in merge 23's resolution.
 
-9 of 27 merges resolve overlaps; each names its files in its message.
+Where a follow-up's later tip does not descend from its earlier one, the merge of the later tip resolves to the earlier merge's result plus the difference between the two tips.
 
-The `integration: describe the merged branches` commit only adds or updates this file and `maintainers/integration-status.sh`.
+Deliberate changes from the earlier integration: an opener without a boot identity that finds a marker throws and leaves the cache (#69, G8), where the earlier integration reset it, because a reset there could remove a store that another process is using. The open-path resolve is retried while a reset races it (G10), where the earlier integration's `cache_key` threw.
+
+## Deploy effects
+
+Deploying this branch over the earlier integration changes the following on the farm:
+- An empty boot marker now resets its cache, where the earlier integration kept the cache. G8 writes the marker by rename, so new code never leaves one empty; an old cache holding one resets once.
+- Commits without a boot identity no longer flush the index's meta page (#57's form). Linux hosts have a boot identity and take the marker path.
+- Directories that an earlier reset left as `<dir>.reset.<pid>.<time>` are no longer swept (#63 removes only its own `<dir>.reset`). Remove them by hand once after deploy.
+- The fetcher's cache key is now "tarmac2" (upstream main), so each tarball is downloaded again once.
+- A tarball download is written to a file before it is ingested (#68), so the transfer no longer overlaps the ingest.
+
+## Not merged
+
+- G11b (the README sentence on a bind mount of a cache): held by the boundary.
+- G7 (plugin-git check under the git-pinned Nix): waits on upstream's nix-git bump.
+
+Dropped from the earlier integration: `nix-git-re2c` (#43's nixpkgs gives nix-expr re2c).
+
+The `integration: describe the merged drafts` commit only adds or updates this file and `maintainers/integration-status.sh`.
 
 `maintainers/integration-status.sh [remote]` compares each row with the remote: branch head, and whether that head is merged here.
-

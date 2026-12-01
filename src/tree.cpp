@@ -3,8 +3,10 @@
 
 #include <archive.h>
 #include <archive_entry.h>
+#include <fcntl.h>
 #include <openssl/evp.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -60,10 +62,9 @@ constexpr size_t kHashBufSize = 1 << 16;
 // chunks this big are hashed directly instead of being copied into the buffer
 constexpr size_t kHashDirectThreshold = 256;
 
-// One file name, as nix::Filename (nix/util/filename.hh) requires: not
-// empty, '.' or '..', and without '/' or NUL. Every name tarmac stores is
-// one: split_path drops the other components of a tarball's paths, and Nix
-// names directory entries with nix::Filename.
+// One file name: not empty, '.' or '..', and without '/' or NUL. tarmac
+// stores no other: split_path drops such components of a tarball's paths,
+// and Nix's NAR parser refuses them.
 auto is_file_name(std::string_view name) -> bool {
   return !name.empty() && name != "." && name != ".." && !name.contains('/') &&
          !name.contains('\0');
@@ -127,6 +128,17 @@ auto flush_tree(TreeStore &store, MemNode &root) -> std::string {
     dir->children.clear();
   }
   return std::move(root.id);
+}
+
+// the tree as it stands, without consuming it
+auto snapshot_tree(TreeStore &store, const MemNode &dir) -> std::string {
+  std::vector<TreeEntry> entries;
+  entries.reserve(dir.children.size());
+  for (const auto &[name, sub] : dir.children) {
+    entries.push_back(
+        {name, sub.type, sub.type == 'd' ? snapshot_tree(store, sub) : sub.id});
+  }
+  return store.putTree(entries);
 }
 
 auto lookup_node(const MemNode &root,
@@ -294,11 +306,13 @@ auto read_item(archive *arc, archive_entry *header, ReadBuf &buf) -> TarItem {
   return item;
 }
 
-void read_items(archive *arc, ItemQueue &queue) {
+// `newest` becomes the newest member mtime
+void read_items(archive *arc, ItemQueue &queue, int64_t &newest) {
   archive_entry *header = nullptr;
   auto buf = std::make_unique<ReadBuf>();
   int res = 0;
   while ((res = archive_read_next_header(arc, &header)) == ARCHIVE_OK) {
+    newest = std::max<int64_t>(newest, archive_entry_mtime(header));
     queue.push(read_item(arc, header, *buf));
   }
   if (res != ARCHIVE_EOF) {
@@ -432,10 +446,15 @@ auto TreeStore::hasTree(const std::string &tree_id) -> bool {
 
 auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   const ArchivePtr guard(arc, archive_read_free);
+  // a failure anywhere below, in the archive or in a write, drops the
+  // batch opened below instead of keeping the writer until this process
+  // commits again; a batch the caller had open is left to the caller
+  const BatchGuard batch(store.cas());
   ItemQueue queue;
+  int64_t newest = 0; // the producer's until it is joined
   std::jthread producer([&] -> void {
     try {
-      read_items(arc, queue);
+      read_items(arc, queue, newest);
       queue.finish();
     } catch (...) {
       queue.finish(std::current_exception());
@@ -445,6 +464,19 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   IngestResult res;
   MemNode root;
   TarItem item;
+  // A large ingest is committed in pieces, and the writer lock is free
+  // after each. Until the root below exists, another process's collection
+  // would drop the blobs of an earlier piece, so each piece carries roots
+  // of its own: the tree so far, and the blob just put, which is not in
+  // that tree yet. They expire like any other root.
+  store.cas().on_size_commit([&](std::string_view blob) -> void {
+    store.registerRoot(snapshot_tree(store, root));
+    store.registerRoot(std::string(blob), false);
+  });
+  // the hook names this frame: it goes before the tree is consumed below,
+  // and on a throw
+  std::unique_ptr<PackCas, void (*)(PackCas *)> unhook(
+      &store.cas(), [](PackCas *cas) -> void { cas->on_size_commit(nullptr); });
   try {
     while (queue.pop(item)) {
       apply_item(store, root, item, res);
@@ -453,11 +485,13 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
     queue.close(); // unblock the producer so jthread can join
     throw;
   }
+  unhook.reset();
   producer.join();
   if (queue.err) {
     std::rethrow_exception(queue.err);
   }
 
+  res.last_modified = newest;
   res.root = flush_tree(store, root);
   store.registerRoot(res.root);
   store.sync();
@@ -474,6 +508,44 @@ auto ingest_tarball_file(TreeStore &store, const std::string &path)
       ARCHIVE_OK) {
     throw std::runtime_error(path + ": " + archive_err(arc.get()));
   }
+  return ingest_archive(store, arc.release());
+}
+
+auto ingest_spooled(TreeStore &store, const std::string &spool_dir,
+                    const std::string &name, std::mutex &writer,
+                    const std::function<void(int)> &fill) -> IngestResult {
+  std::string path = spool_dir + "/spool.XXXXXX";
+  const int fd = mkostemp(path.data(), O_CLOEXEC);
+  if (fd < 0) {
+    throw std::system_error(errno, std::generic_category(), "mkostemp " + path);
+  }
+  struct Closer {
+    int fd;
+    explicit Closer(int open) : fd(open) {}
+    Closer(const Closer &) = delete;
+    Closer(Closer &&) = delete;
+    auto operator=(const Closer &) -> Closer & = delete;
+    auto operator=(Closer &&) -> Closer & = delete;
+    ~Closer() { close(fd); }
+  } const closer{fd};
+  // without a name before the first byte: nothing is left behind,
+  // whatever ends the process
+  if (unlink(path.c_str()) < 0) {
+    throw std::system_error(errno, std::generic_category(), "unlink " + path);
+  }
+  fill(fd);
+  if (lseek(fd, 0, SEEK_SET) < 0) {
+    throw std::system_error(errno, std::generic_category(),
+                            "lseek a spool file in " + spool_dir);
+  }
+  ArchivePtr arc(archive_read_new(), archive_read_free);
+  archive_read_support_filter_all(arc.get());
+  archive_read_support_format_all(arc.get());
+  if (archive_read_open_fd(arc.get(), fd, kArchiveBlockSize) != ARCHIVE_OK) {
+    throw std::runtime_error("failed to read " + name + ": " +
+                             archive_err(arc.get()));
+  }
+  const std::scoped_lock lock(writer);
   return ingest_archive(store, arc.release());
 }
 
@@ -535,7 +607,7 @@ void TreeStore::touchRoot(const std::string &root, bool tree) {
 
 TreeStore::~TreeStore() {
   try {
-    sync();
+    flush_touches();
   } catch (...) { // NOLINT(bugprone-empty-catch)
   }
 }
@@ -543,6 +615,11 @@ TreeStore::~TreeStore() {
 void TreeStore::sync() {
   flush_touches();
   cas_->sync();
+}
+
+void TreeStore::commit() {
+  flush_touches();
+  cas_->commit();
 }
 
 void TreeStore::flush_touches() {
@@ -555,21 +632,22 @@ void TreeStore::flush_touches() {
   for (const auto &[key, stamp] : batch) {
     records.emplace_back(key, be64(stamp));
   }
-  if (!records.empty()) {
-    cas_->meta_put(records);
-  }
+  cas_->meta_put(records);
 }
 
-auto TreeStore::expire_roots(std::string_view prefix, uint64_t now) -> size_t {
+auto TreeStore::expire_roots(std::string_view prefix, uint64_t now,
+                             bool remove) -> size_t {
   std::vector<std::string> expired;
+  // a root stamped after `now`, by a writer the pass waited for, is new
   cas_->meta_scan(prefix,
                   [&](std::string_view key, std::string_view val) -> bool {
-                    if (is_timestamp(val) && now - rbe64(val) >= ttl_ns_) {
+                    if (is_timestamp(val) && rbe64(val) <= now &&
+                        now - rbe64(val) >= ttl_ns_) {
                       expired.emplace_back(key);
                     }
                     return true;
                   });
-  if (!expired.empty()) {
+  if (remove) {
     cas_->meta_del(expired);
   }
   return expired.size();
@@ -601,30 +679,40 @@ void TreeStore::maybeGc() {
     return;
   }
   cas_->meta_put("lastgc", be64(now));
-  if (expire_roots("R", now) + expire_roots("B", now) == 0) {
+  // a pass with nothing to expire takes no writer lock
+  if (expire_roots("R", now, false) + expire_roots("B", now, false) == 0) {
     return;
   }
   std::unordered_set<std::string> live;
-  std::vector<std::string> broken;
-  cas_->meta_scan("R", [&](std::string_view key, std::string_view) -> bool {
-    const std::string root(key.substr(1));
-    try {
-      mark_live(root, live);
-    } catch (const std::exception &) {
-      broken.push_back("R" + root);
+  // under the writer lock, which a batch holds from its first write to
+  // its commit: no batch commits a root between the keep-set and the
+  // sweep
+  const auto mark = [&] -> bool {
+    if (expire_roots("R", now) + expire_roots("B", now) == 0) {
+      return false;
     }
-    return true;
-  });
-  if (!broken.empty()) {
+    std::vector<std::string> broken;
+    cas_->meta_scan("R", [&](std::string_view key, std::string_view) -> bool {
+      const std::string root(key.substr(1));
+      try {
+        mark_live(root, live);
+      } catch (const std::exception &) {
+        broken.emplace_back(key);
+      }
+      return true;
+    });
     cas_->meta_del(broken);
-  }
-  cas_->meta_scan("B", [&](std::string_view key, std::string_view) -> bool {
-    live.insert(std::string(key.substr(1)));
+    cas_->meta_scan("B", [&](std::string_view key, std::string_view) -> bool {
+      live.insert(std::string(key.substr(1)));
+      return true;
+    });
     return true;
-  });
-  cas_->compact([&](std::string_view hash) -> bool {
-    return live.contains(std::string(hash));
-  });
+  };
+  cas_->compact(
+      [&](std::string_view hash) -> bool {
+        return live.contains(std::string(hash));
+      },
+      mark);
 }
 
 auto TreeStore::roots_info() -> std::vector<TreeStore::RootInfo> {

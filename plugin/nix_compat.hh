@@ -5,11 +5,6 @@
 #include <nix/store/derivations.hh>
 #include <nix/store/path.hh>
 #include <nix/store/store-dir-config.hh>
-#include <nix/util/archive.hh>
-#include <nix/util/canon-path.hh>
-#include <nix/util/file-content-address.hh>
-#include <nix/util/memory-source-accessor.hh>
-#include <nix/util/serialise.hh>
 #include <nix/util/source-accessor.hh>
 
 #include <string>
@@ -64,37 +59,6 @@ inline auto unparseDrv(const nix::StoreDirConfig &store,
 #endif
 }
 
-// Restores a Flat or NAR serialisation into the empty accessor. NixOS/nix
-// #15392 made a FileSystemObjectSink create only its own root, with no path
-// argument, and added restorePath(sink, source, method) to do this dispatch.
-// The overload is detected rather than a version compared, because the merge
-// commit itself still reports 2.36.
-// Sink is a template parameter only so that the branch not taken is dependent
-// and never instantiated.
-template <typename Sink = nix::MemorySink>
-void restoreToMemory(nix::MemorySourceAccessor &accessor, nix::Source &source,
-                     nix::FileSerialisationMethod method) {
-  Sink sink{accessor};
-  if constexpr (requires(Sink &s, nix::Source &src,
-                         nix::FileSerialisationMethod m) {
-                  nix::restorePath(s, src, m);
-                }) {
-    nix::restorePath(sink, source, method);
-  } else {
-    switch (method) {
-    case nix::FileSerialisationMethod::NixArchive:
-      nix::parseDump(sink, source);
-      break;
-    case nix::FileSerialisationMethod::Flat:
-      accessor.root = nix::MemorySourceAccessor::File::Regular{};
-      sink.createRegularFile(nix::CanonPath::root, [&](auto &fileSink) {
-        source.drainInto(fileSink);
-      });
-      break;
-    }
-  }
-}
-
 // Whether a file name names a derivation. NixOS/nix renamed
 // nix::isDerivation(std::string_view) to isDerivationFileName (b60d550b) with
 // no version bump, so this is its body, the same before and after.
@@ -120,10 +84,10 @@ inline auto drvReferences(const nix::Derivation &drv) -> nix::StorePathSet {
 }
 #endif
 
-// NixOS/nix 7569dc8726 named directory entries with nix::Filename, a string
-// that is one file name, instead of std::string, with no version bump. The
-// key type is detected; Name is a template parameter only so that the branch
-// not taken is dependent and never instantiated.
+// Nix master names directory entries with nix::Filename, a string that is
+// one file name, instead of std::string since its commit 7569dc87, with no
+// version bump. The key type is detected; Name is a template parameter only
+// so that the branch not taken is dependent and never instantiated.
 
 // The DirEntries key for a tree entry's name. readTree refuses a name that is
 // not one file name, so it is known valid: Nix's asserting constructor.

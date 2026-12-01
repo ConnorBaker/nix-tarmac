@@ -26,8 +26,11 @@ ZFS-backed server, average of 3 runs (`bench/e2e_bench.sh`):
 | re-import into /nix/store | 10.3 s | 8.8 s |
 
 The tarball comes from a local file, so the first-fetch row excludes
-network time. With a real download the unpack and hash work overlaps
-the transfer.
+network time. A download is written to a file in the cache directory
+first, so the unpack and hash work follows the transfer; no other
+process waits for the cache while the transfer lasts. The nix-tarmac
+numbers in this table and in the next were measured before that, when
+a download was unpacked as it arrived, and not again since.
 Files shared between revisions are stored once.
 One nixpkgs revision takes 102 MiB, a second one 200 commits later adds 5 MiB (`bench/size_bench.sh`).
 Git needs 69 MiB for the same two revisions because zlib compresses better than LZ4.
@@ -35,7 +38,8 @@ Git needs 69 MiB for the same two revisions because zlib compresses better than 
 Over the network it also matters which compression the tarball uses.
 nixpkgs channels are published as both xz- and zstd-compressed
 tarballs. zstd decompresses fast enough to fully overlap with the
-download, but the builtin fetcher's per-file import cost hides most of
+download where a fetcher unpacks the bytes as they arrive, as the
+builtin one does, but its per-file import cost hides most of
 that. Fetching `channels.nixos.org/nixpkgs-unstable/nixexprs.tar.*`
 from a datacenter server, fresh download each run, average of 3 runs
 (`bench/network_bench.sh`). "First fetch" starts with a cold cache.
@@ -48,8 +52,9 @@ from a datacenter server, fresh download each run, average of 3 runs
 | `tar.xz`, first fetch | 10.6 s | 3.0 s |
 | `tar.xz`, re-fetch | 2.3 s | 2.3 s |
 
-With the plugin a cold fetch costs barely more than a re-fetch: ingest
-and a single hash pass overlap the download.
+When this was measured, a cold fetch with the plugin cost barely more
+than a re-fetch: ingest and a single hash pass overlapped the
+download. Now it costs the download and then the ingest.
 
 ## The cache
 
@@ -58,7 +63,17 @@ Everything lives in one content-addressed packfile in
 Identical content is stored once, no matter which feature wrote it.
 Entries unused for 30 days are garbage collected automatically. If
 the cache is detected as corrupt it is wiped and everything
-regenerates on the next run.
+regenerates on the next run. Corrupt means an error that speaks of the
+cache's content: damage, or a format this build does not read. The
+cache is also wiped after a commit or a flush of its index failed with
+a system error, in an open or in a write: the process that met the
+failure marks the cache and writes no more to it, and the next open
+wipes it. If the mark cannot be created the error says so and the
+cache stays. An open that fails for any other reason (no file
+descriptors, no permission, an index written by another LMDB build, a
+damage that LMDB reports as something else) leaves the cache alone and
+names its directory in the error, and removing that directory is a
+cure if the error stays.
 
 ## Eval store
 
@@ -94,13 +109,14 @@ nothing.
 Without a path, `tarmac://` uses the shared cache described above.
 Eval records survive as long as something reads them. Pass an
 explicit path like `tarmac:///var/cache/evalstore` for an isolated
-store with its own retention.
+store with its own retention. On Linux the eval store does not wait for
+the disk on a write; after an unclean shutdown, or at the next boot
+after an evaluator writing to it was killed, its cache directory starts
+empty, fetched trees in the shared cache included.
 
 A process opens each cache once, however its path is spelled and
 through any symlink to it: the fetcher and a `tarmac://` store on the
-same directory share it. A bind mount of the directory at a second
-path is a second name for it, and a process using both paths opens the
-cache's LMDB environment twice, which LMDB does not support.
+same directory share it.
 
 ## Installation
 

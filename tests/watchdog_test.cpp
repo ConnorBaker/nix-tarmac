@@ -1,14 +1,16 @@
-// watchdog_test WATCHDOG: the contract of tests/watchdog.cpp, checked on
-// the binary meson runs every test under
+// watchdog_test WATCHDOG: what tests/watchdog.cpp promises, checked on the
+// binary that meson runs every test under. Nothing here is decided by how
+// long a step took: a test that must outlast its budget blocks until this
+// process closes a pipe or dies.
 #include <cassert>
-#include <cerrno>
 #include <csignal>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
-#include <poll.h>
+#include <fcntl.h>
 #include <string>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -18,111 +20,67 @@ namespace {
 
 const char *self;
 const char *watchdog;
+bool starve = false; // the next watchdog started may not fork
 
-void sleep_ms(long ms) {
-  timespec left{.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1'000'000};
-  while (nanosleep(&left, &left) < 0 && errno == EINTR) {
-  }
-}
-
-// The test the watchdog runs: `self --child OP [ARG [READY_FD]]`.
-auto child(char **argv) -> int {
+// The test the watchdog runs: `self --child OP [ARG]`.
+int child(char **argv) {
   const std::string op = argv[2];
   if (op == "exit") {
     return atoi(argv[3]);
   }
-  if (op == "abort") {
-    abort();
+  if (op == "kill") {
+    raise(SIGKILL);
   }
-  if (op == "sleep") {
-    if (argv[4] != nullptr) {
-      const int ready = atoi(argv[4]);
-      const ssize_t wrote = write(ready, "r", 1);
-      assert(wrote == 1);
-      close(ready);
-    }
-    sleep_ms(atol(argv[3]));
-    return 0;
+  if (op == "fork" && fork() < 0) {
+    return 1;
   }
-  if (op == "fork") {
-    // a grandchild that keeps READY_FD open for as long as it lives
-    const int ready = atoi(argv[4]);
-    const pid_t pid = fork();
-    assert(pid >= 0);
-    if (pid == 0) {
-      const ssize_t wrote = write(ready, "r", 1);
-      assert(wrote == 1);
-      sleep_ms(atol(argv[3]));
-      _exit(0);
-    }
-    close(ready);
-    sleep_ms(atol(argv[3]));
-    return 0;
-  }
-  return 99;
+  // "block", and "fork" with its child: until descriptor ARG reads
+  // end-of-file
+  char byte = 0;
+  return read(atoi(argv[3]), &byte, 1) < 0;
 }
 
-[[noreturn]] void exec_watchdog(const char *budget,
-                                const std::vector<std::string> &args) {
-  const rlimit no_core{0, 0};
-  setrlimit(RLIMIT_CORE, &no_core);
-  std::vector<std::string> owned = args;
+// Start `watchdog BUDGET self --child ARGS...` with its stderr on `err`:
+// leading a process group of its own, as meson starts a test, or, with
+// `led`, in the group of a process that exits as the watchdog exited.
+pid_t start(const char *budget, std::vector<std::string> args, int err,
+            bool led = false) {
+  const pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid != 0) {
+    return pid;
+  }
+  setpgid(0, 0);
+  if (led) {
+    const pid_t inner = fork();
+    if (inner != 0) {
+      int status = 0;
+      waitpid(inner, &status, 0);
+      _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 99);
+    }
+  }
+  dup2(err, STDERR_FILENO);
   std::vector<char *> argv{const_cast<char *>(watchdog),
-                           const_cast<char *>(budget), const_cast<char *>(self),
+                           const_cast<char *>(budget),
+                           const_cast<char *>(self),
                            const_cast<char *>("--child")};
-  for (auto &arg : owned) {
+  for (auto &arg : args) {
     argv.push_back(arg.data());
   }
   argv.push_back(nullptr);
+  if (starve) {
+    const rlimit none{0, 0};
+    setrlimit(RLIMIT_NPROC, &none);
+  }
   execv(watchdog, argv.data());
-  _exit(127);
+  _exit(126);
 }
 
-auto wait_for(pid_t pid) -> int {
+int wait_for(pid_t pid) {
   int status = 0;
-  while (waitpid(pid, &status, 0) < 0) {
-    assert(errno == EINTR);
-  }
+  const pid_t got = waitpid(pid, &status, 0);
+  assert(got == pid);
   return status;
-}
-
-// Start `watchdog BUDGET self --child ARGS...` in a process group of its
-// own, as meson does, so a timeout kills that case and not this test.
-auto start(const char *budget, const std::vector<std::string> &args) -> pid_t {
-  const pid_t pid = fork();
-  assert(pid >= 0);
-  if (pid == 0) {
-    setpgid(0, 0);
-    exec_watchdog(budget, args);
-  }
-  setpgid(pid, pid);
-  return pid;
-}
-
-constexpr int kWatchdogKilled = 42;
-
-// Start the watchdog in a group led by another process, as meson
-// --interactive leaves it; that process exits kWatchdogKilled once the
-// watchdog has died of SIGKILL, unless it was killed itself.
-auto start_led(const char *budget, const std::vector<std::string> &args)
-    -> pid_t {
-  const pid_t leader = fork();
-  assert(leader >= 0);
-  if (leader == 0) {
-    setpgid(0, 0);
-    const pid_t pid = fork();
-    if (pid < 0) {
-      _exit(1);
-    }
-    if (pid == 0) {
-      exec_watchdog(budget, args);
-    }
-    const int status = wait_for(pid);
-    _exit(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL ? kWatchdogKilled
-                                                             : 1);
-  }
-  setpgid(leader, leader);
-  return leader;
 }
 
 } // namespace
@@ -132,79 +90,81 @@ int main(int argc, char **argv) {
     return child(argv);
   }
   assert(argc == 2);
+  // meson runs this test, as it runs every test, as the child of a
+  // watchdog that leads the test's process group (not so, and failing
+  // here, under meson test --interactive or --gdb)
+  assert(getpgrp() == getppid() && "not run under the watchdog");
   self = argv[0];
   watchdog = argv[1];
 
-  // a test that returns in time ends the way it ended
-  {
-    const int status = wait_for(start("60", {"exit", "3"}));
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 3);
-  }
-  {
-    const int status = wait_for(start("60", {"abort"}));
-    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+  // a test that returns keeps its exit status, or 128 + its signal
+  int status = wait_for(start("3400", {"exit", "3"}, STDERR_FILENO));
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 3);
+  status = wait_for(start("3400", {"kill"}, STDERR_FILENO));
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGKILL);
+
+  // a test that cannot be started
+  self = "./no-such-test";
+  status = wait_for(start("3400", {}, STDERR_FILENO));
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 127);
+  self = argv[0];
+
+  // a watchdog that cannot fork has not run the test and says so; root
+  // is not held to the process limit that makes the fork fail
+  if (geteuid() != 0) {
+    starve = true;
+    status = wait_for(start("3400", {"exit", "0"}, STDERR_FILENO));
+    starve = false;
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 99);
   }
 
-  // a test that has not returned when its budget runs out is killed,
-  // watchdog and all
-  {
-    const int status = wait_for(start("1", {"sleep", "20000"}));
-    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
-  }
+  // The tests below block on hold[0] until this process closes hold[1]
+  // or dies; no other process has hold[1] after its exec.
+  int hold[2];
+  int piped = pipe(hold);
+  assert(piped == 0);
+  fcntl(hold[1], F_SETFD, FD_CLOEXEC);
+  const std::string blocked = std::to_string(hold[0]);
+  char buf[256];
+  ssize_t got = 0;
 
-  // and so is every process the test started: one left behind would keep
-  // meson waiting on the test's output, holding the build as a hang would
-  {
-    int alive[2];
-    const int piped = pipe(alive);
-    assert(piped == 0);
-    const pid_t pid = start("1", {"fork", "60000", std::to_string(alive[1])});
-    close(alive[1]);
-    char byte = 0;
-    const ssize_t got = read(alive[0], &byte, 1);
-    assert(got == 1);
-    const int status = wait_for(pid);
-    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
-    // the pipe reads end-of-file once no process holds its write end
-    pollfd hangup{.fd = alive[0], .events = POLLIN, .revents = 0};
-    const int ready = poll(&hangup, 1, 30'000);
-    assert(ready == 1 && "a grandchild outlived the watchdog's kill");
-    const ssize_t eof = read(alive[0], &byte, 1);
-    assert(eof == 0);
-    close(alive[0]);
+  // a test past its budget: the watchdog dies with the test and the
+  // test's child, as the group meson made for them, and has said why.
+  // Its stderr reads end-of-file once all three are gone.
+  int out[2];
+  piped = pipe(out);
+  assert(piped == 0);
+  pid_t pid = start("1", {"fork", blocked}, out[1]);
+  close(out[1]);
+  status = wait_for(pid);
+  assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+  std::string said;
+  while ((got = read(out[0], buf, sizeof buf)) > 0) {
+    said.append(buf, static_cast<size_t>(got));
   }
+  assert(said.find("running time") != std::string::npos);
+  close(out[0]);
 
-  // a watchdog that does not lead its group kills the test alone, not the
-  // group it shares (with meson itself, under meson --interactive)
-  {
-    const int status = wait_for(start_led("1", {"sleep", "20000"}));
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == kWatchdogKilled &&
-           "the watchdog killed a group it does not lead");
+  // in a group it does not lead (meson --interactive) the watchdog kills
+  // the test alone, reaps it and fails: when the group's leader has
+  // exited, nothing holds the test's stderr any more, and (on Linux,
+  // where an orphan can be handed to this process) no child is left
+#ifdef __linux__
+  piped = prctl(PR_SET_CHILD_SUBREAPER, 1);
+  assert(piped == 0);
+#endif
+  piped = pipe(out);
+  assert(piped == 0);
+  pid = start("1", {"block", blocked}, out[1], true);
+  close(out[1]);
+  status = wait_for(pid);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 1);
+  fcntl(out[0], F_SETFL, O_NONBLOCK);
+  while ((got = read(out[0], buf, sizeof buf)) > 0) {
   }
-
-  // time the test spends stopped is not running time: stopped for 3 s of
-  // its 4 s, it has run about 1 s of its 2 s budget. SIGSTOP of the group
-  // stands in for a freeze of the build's cgroup, which a test cannot
-  // make; either stops every task in it while the clocks run on.
-  {
-    int ready[2];
-    const int piped = pipe(ready);
-    assert(piped == 0);
-    const pid_t pid = start("2", {"sleep", "4000", std::to_string(ready[1])});
-    close(ready[1]);
-    char byte = 0;
-    const ssize_t got = read(ready[0], &byte, 1);
-    assert(got == 1);
-    close(ready[0]);
-    sleep_ms(300);
-    const int stopped = kill(-pid, SIGSTOP);
-    assert(stopped == 0);
-    sleep_ms(3000);
-    const int resumed = kill(-pid, SIGCONT);
-    assert(resumed == 0);
-    const int status = wait_for(pid);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-  }
-
-  printf("watchdog test ok\n");
+  assert(got == 0 && "the test outlived its watchdog");
+#ifdef __linux__
+  got = waitpid(-1, nullptr, WNOHANG);
+  assert(got == -1 && "the watchdog left its test unreaped");
+#endif
 }

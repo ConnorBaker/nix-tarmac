@@ -4,7 +4,7 @@
   newScope,
   fetchFromGitHub,
   nixVersions,
-  re2c,
+  runCommand,
   symlinkJoin,
 }:
 lib.makeScope newScope (
@@ -24,18 +24,7 @@ lib.makeScope newScope (
     };
     nixGit =
       ((nixVersions.nixComponents_git.overrideSource nixGitSrc).overrideScope (
-        _final: prev: {
-          inherit (nixGitPin) version;
-          # Nix 15e1eb4b54 (2.37pre) lexes with re2c instead of flex; the
-          # pinned nixpkgs' nix-expr recipe gives it only flex. re2c is
-          # added beside flex, so nix-expr configures whether nix-git.json
-          # is before that commit (flex) or at or after it (re2c). nixpkgs
-          # dfd52640f0b8 picks one by version instead: drop this override
-          # once the nixpkgs input has that.
-          nix-expr = prev.nix-expr.overrideAttrs (old: {
-            nativeBuildInputs = old.nativeBuildInputs ++ [ re2c ];
-          });
-        }
+        _final: _prev: { inherit (nixGitPin) version; }
       )).nix-everything;
     nixFor = version: if version == "git" then nixGit else nixVersions.${version};
 
@@ -92,33 +81,36 @@ lib.makeScope newScope (
     plugin-dispatcher = self.mkDispatcher [ ];
 
     # one LMDB environment per cache in a process (plugin/ctx.hh)
-    one-cache = self.callPackage ./tests/one-cache.nix {
+    one-cache = self.callPackage ./one-cache.nix {
+      nix = nixVersions.latest;
+      plugin = self.default;
+    };
+
+    # a tree read through the plugin's accessor is the builtin fetcher's
+    fetch-tree = self.callPackage ./fetch-tree.nix {
+      nix = nixVersions.latest;
+      plugin = self.default;
+    };
+
+    # an object stored through the eval store is at most one synchronous
+    # flush of the index
+    eval-store = self.callPackage ./eval-store.nix {
       nix = nixVersions.latest;
       plugin = self.default;
     };
 
     # a failed tarball download reports the download's error
-    fetch-error = self.callPackage ./tests/fetch-error.nix {
+    fetch-error = self.callPackage ./fetch-error.nix {
       nix = nixVersions.latest;
       plugin = self.default;
     };
 
-    # a fetched tree read through the plugin's accessor is the builtin
-    # fetcher's, under the git-pinned Nix (its directory entries' API is
-    # the newest the plugin is built for)
-    fetch-tree-git = self.callPackage ./tests/fetch-tree.nix {
-      plugin = self.versionPlugins.plugin-git;
-      # that Nix without its own unit and functional suites as a build
-      # gate: they are Nix's checks, not the plugin's, and nixpkgs'
-      # recipes for them can lag behind the pinned Nix's needs
-      nix = self.versionPlugins.plugin-git.nix.overrideAttrs { doCheck = false; };
-    };
-
-    # an evaluation spanning a reset of its eval store fails
-    after-reset = self.callPackage ./tests/after-reset.nix {
-      nix = nixVersions.latest;
-      plugin = self.default;
-    };
+    # tests/after_reset.sh in the build sandbox, under the default plugin's Nix
+    after-reset = runCommand "nix-tarmac-after-reset" { nativeBuildInputs = [ nixVersions.latest ]; } ''
+      export HOME=$TMPDIR
+      bash ${./tests/after_reset.sh} ${self.default}/lib/nix/plugins $TMPDIR/work
+      touch $out
+    '';
 
     # a C API client of a tarmac store refuses answers from a replaced cache
     c-api-after-reset = self.callPackage ./tests/c-api-after-reset.nix {

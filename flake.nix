@@ -68,24 +68,17 @@
           inherit (scope) plugin-dispatcher;
         }
         // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system) {
-          # Linux: strace, and the sandbox these scripts were run in
-          inherit (scope)
-            one-cache
-            after-reset
-            c-api-after-reset
-            fetch-error
-            fetch-tree-git
-            ;
-
-          # The tests as the deploy builds them: nix-optimization's tarmac.nix
-          # builds Tarmac with llvmPackages_22.stdenv (to match its Clang-built
-          # Nix libraries) and runs these tests. This pin mirrors that one by
-          # hand; nothing keeps the two in step. glibc's fortified headers
-          # route calls differently for Clang than for GCC (syslog() to
-          # __vsyslog_chk instead of __syslog_chk, <bits/syslog.h>), which the
-          # GCC-built tests above never exercise. glibc only: on Darwin there
-          # is no such split, and crash_test's open_errors_keep_cache is
-          # `#ifdef __linux__`.
+          # strace
+          inherit (scope) one-cache;
+          # run on Linux only so far
+          inherit (scope) fetch-tree eval-store;
+          # a local HTTP server in the build sandbox
+          inherit (scope) fetch-error;
+          inherit (scope) after-reset c-api-after-reset;
+          # glibc's fortified <bits/syslog.h> routes syslog() to
+          # __vsyslog_chk under Clang, to __syslog_chk under GCC; the tests
+          # interpose both, and only this check builds them with Clang
+          # (Clang 22, the release the earlier integration's check used)
           tests-clang = scope.tests.override {
             inherit (nixpkgs.legacyPackages.${system}.llvmPackages_22) stdenv;
           };

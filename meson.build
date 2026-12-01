@@ -41,36 +41,26 @@ core_dep = declare_dependency(link_with: core, include_directories: 'src',
 executable('bench', 'bench/bench.cpp', dependencies: core_dep)
 executable('gc_bench', 'bench/gc_bench.cpp', dependencies: core_dep)
 
-# Every test runs under tests/watchdog.cpp, which fails it once it has had
-# its budget of running time; meson's own timeout is off (0), since nixpkgs
-# turns it off anyway and it would count time the build spends frozen.
-# A budget is three times the slowest pass on record (all build logs to
-# 2026-11-21), rounded up to 100 s, and never under 300 s: crash_test
-# waits on the filesystem journal for its syncs and passed after up to
-# 323 s on a busy aarch64 builder; the rest, model_test since it stopped
-# syncing, under 10 s.
-watchdog = executable('watchdog', 'tests/watchdog.cpp')
-test_budgets = {
-  'model_test': 300,
-  'corrupt_test': 300,
-  'nar_test': 300,
-  'crash_test': 1000,
-  'gc_test': 300,
-  'tar_semantics_test': 300,
-  # must fail: killed by its watchdog, see the file
-  'hang_probe': 1,
-}
-foreach t, budget : test_budgets
-  test(t, watchdog,
-    args: [budget.to_string(),
-           executable(t, 'tests' / t + '.cpp', dependencies: core_dep)],
-    should_fail: t == 'hang_probe',
-    timeout: 0)
+foreach t : ['model_test', 'corrupt_test', 'nar_test', 'crash_test', 'gc_test',
+             'tar_semantics_test', 'compact_flush_test', 'dir_fsync_test',
+             'root_flush_test', 'cloexec_test', 'ingest_root_test',
+             'commit_test', 'ingest_spooled_test', 'reset_test',
+             'ingest_lock_test', 'poison_test', 'flush_poison_test',
+             'marker_test', 'pack_durable_test', 'reset_reason_test']
+  test(t, executable(t, 'tests' / t + '.cpp', dependencies: core_dep),
+    timeout: 300)
 endforeach
-test('watchdog_test', watchdog,
-  args: ['300', executable('watchdog_test', 'tests/watchdog_test.cpp'),
-         watchdog],
-  timeout: 0)
+
+# `meson test` runs every test under tests/watchdog.cpp, which fails it
+# after 3400 s of running time; a Nix build turns the timeouts off.
+watchdog = executable('watchdog', 'tests/watchdog.cpp')
+add_test_setup('watchdog', exe_wrapper: [watchdog.full_path(), '3400'],
+  is_default: true)
+watchdog_test = executable('watchdog_test', 'tests/watchdog_test.cpp')
+test('watchdog_test', watchdog_test, args: [watchdog], timeout: 300)
+# must fail: a test that a signal killed has not passed
+test('signal_probe', watchdog_test, args: ['--child', 'kill'],
+  should_fail: true)
 
 if fuzzing
   executable('fuzz_ingest', 'fuzz/fuzz_ingest.cc',

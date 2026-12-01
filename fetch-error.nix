@@ -1,24 +1,24 @@
-# tests/one_cache.sh in the build sandbox, against the default plugin and
+# fetch-error.sh in the build sandbox, against the default plugin and
 # the Nix it is built for
 {
   runCommand,
-  strace,
   gnutar,
   gzip,
+  python3,
   nix,
   plugin,
 }:
-runCommand "nix-tarmac-one-cache"
+runCommand "nix-tarmac-fetch-error"
   {
     nativeBuildInputs = [
       nix
-      strace
       gnutar
       gzip
+      python3
     ];
   }
   ''
     export HOME=$TMPDIR
-    bash ${./one_cache.sh} ${plugin}/lib/nix/plugins "$TMPDIR/work"
+    bash ${./fetch-error.sh} ${plugin}/lib/nix/plugins "$TMPDIR/work"
     touch $out
   ''

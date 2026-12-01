@@ -36,13 +36,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <unistd.h>
-#include <vector>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -125,7 +122,17 @@ auto ingest(TreeStore &tree, const nix::MemorySourceAccessor::File &file)
 auto parseToMemory(nix::Source &source, nix::FileSerialisationMethod method)
     -> nix::ref<nix::MemorySourceAccessor> {
   auto accessor = nix::make_ref<nix::MemorySourceAccessor>();
-  nix_compat::restoreToMemory(*accessor, source, method);
+  nix::MemorySink sink{*accessor};
+  switch (method) {
+  case nix::FileSerialisationMethod::NixArchive:
+    parseDump(sink, source);
+    break;
+  case nix::FileSerialisationMethod::Flat:
+    accessor->root = nix::MemorySourceAccessor::File::Regular{
+        .contents = source.drain(),
+    };
+    break;
+  }
   return accessor;
 }
 
@@ -246,61 +253,43 @@ struct TarmacStoreConfig : std::enable_shared_from_this<TarmacStoreConfig>,
   }
 };
 
-// A process that took a path from the eval store, by writing it or finding
-// it valid, may print it. If a reset replaced the cache since, no later
-// process finds that path, and a check in a store call cannot see a reset
-// that lands between calls, after the process last used the store. So
-// such a process checks at exit, and fails if its cache was replaced.
-// Nix gives a plugin no exit status to set: the check runs as an exit
-// handler and ends the process with _exit, after flushing what exit(3)
-// would have flushed. glibc's on_exit(3) passes the handler the status the
-// process is exiting with, and a failure's own status is kept (as exit(3)
-// keeps it, its low 8 bits: 256 would exit 0, and becomes 1); elsewhere,
-// atexit(3) does not, and the status is 1. A reset after the check is one
-// after the exit, which removes the path just the same, so nothing is held
-// through the exit.
-std::mutex &exitCheckMutex() {
-  static auto *mutex = new std::mutex; // never destroyed: used at exit
-  return *mutex;
-}
-
-std::vector<std::shared_ptr<Ctx>> &exitChecked() {
-  static auto *caches = new std::vector<std::shared_ptr<Ctx>>;
-  return *caches;
-}
-
-// status: the process's exit status, or 0 where it is unknown
-void failIfReplacedAtExit(int status) {
-  const std::scoped_lock lock(exitCheckMutex());
-  for (const auto &ctx : exitChecked()) {
-    try {
-      ctx->store.cas().check_live();
-    } catch (const ReplacedError &err) {
-      std::cout.flush();
-      fflush(nullptr);
-      fprintf(stderr,
-              "error: %s; the paths this process took from it, such as the "
-              "derivations it printed, are gone with it. Build outputs, in "
-              "the build store, are not affected and may still be valid\n",
-              err.what());
-      _exit((status & 0xff) != 0 ? status : 1);
+// A path taken from a cache, written or found valid, may be printed. If a
+// reset has replaced the cache when the process exits, the new cache may
+// not hold that path. Whether the path was printed, or copied to another
+// store, cannot be seen from here: an exit handler looks at the caches a
+// path was taken from, says so at the first one replaced, and ends the
+// process with status 1, or with the status of a process that was failing
+// already (glibc's on_exit passes it; elsewhere it is unknown). An exit
+// handler can set a status only by _Exit, which runs nothing that exit()
+// had still to run: the output streams of the C library are flushed first.
+void warnAtExitIfReplaced(const std::shared_ptr<Ctx> &ctx) {
+  static std::mutex mutex;
+  static std::vector<std::shared_ptr<Ctx>> caches;
+  static constexpr auto check = [](int status) {
+    const std::scoped_lock exiting(mutex);
+    for (const auto &cache : caches) {
+      try {
+        cache->store.cas().check_live();
+      } catch (const ReplacedError &err) {
+        const std::string line =
+            std::string("warning: ") + err.what() +
+            "; the new cache may not hold a path taken from it\n";
+        std::fputs(line.c_str(), stderr);
+        std::fflush(nullptr);
+        // the low 8 bits are the status: 256 would end the process with 0
+        std::_Exit((status & 0xff) != 0 ? status : 1);
+      }
     }
-  }
-}
-
-void checkAtExit(const std::shared_ptr<Ctx> &ctx) {
-  std::call_once(ctx->exitChecked, [&] {
-    const std::scoped_lock lock(exitCheckMutex());
-    if (exitChecked().empty()) {
+  };
+  const std::scoped_lock lock(mutex);
+  if (caches.empty()) {
 #ifdef __GLIBC__
-      on_exit([](int status, void * /*arg*/) { failIfReplacedAtExit(status); },
-              nullptr);
+    on_exit([](int status, void * /*arg*/) { check(status); }, nullptr);
 #else
-      std::atexit([] { failIfReplacedAtExit(0); });
+    std::atexit([] { check(0); });
 #endif
-    }
-    exitChecked().push_back(ctx);
-  });
+  }
+  caches.push_back(ctx);
 }
 
 struct TarmacStore : nix::Store {
@@ -308,6 +297,7 @@ struct TarmacStore : nix::Store {
 
   nix::ref<const Config> config;
   std::shared_ptr<Ctx> state;
+  std::once_flag tookPathOnce;
   std::once_flag publicKeysOnce;
   nix::PublicKeys publicKeysCache;
 
@@ -315,6 +305,11 @@ struct TarmacStore : nix::Store {
       : Store{*conf}, config(conf), state(Ctx::get(conf->dir)) {}
 
   void anchor() override {}
+
+  // this store wrote a path or found one valid
+  void tookPath() {
+    std::call_once(tookPathOnce, warnAtExitIfReplaced, state);
+  }
 
   auto publicKeys() -> const nix::PublicKeys & {
     std::call_once(publicKeysOnce,
@@ -343,10 +338,7 @@ struct TarmacStore : nix::Store {
     state->store.cas().meta_put(metaKey(prefix, path), val);
   }
 
-  // GC may have collected the record's objects, drop it then. A path
-  // found valid is checked after the lookup: a cache a reset replaced
-  // would name a path that no later process finds. (One found invalid
-  // there is written next, and the write fails.)
+  // GC may have collected the record's objects, drop it then
   auto pathRecord(const nix::StorePath &path) -> std::optional<PathRecord> {
     auto raw = metaGet(kPathPrefix, path);
     if (!raw) {
@@ -358,13 +350,12 @@ struct TarmacStore : nix::Store {
       return std::nullopt;
     }
     state->store.cas().check_live();
-    checkAtExit(state);
+    tookPath();
     state->store.touchRoot(rec.root_id, rec.root_type == 'd');
     return rec;
   }
 
-  // the blob that the .drv's sd: record names; GC may have collected it,
-  // drop the record then
+  // nullopt, and the record dropped, when GC collected the blob
   auto drvBlob(const nix::StorePath &path) -> std::optional<std::string> {
     auto id = metaGet(kDrvPrefix, path);
     if (!id) {
@@ -375,7 +366,7 @@ struct TarmacStore : nix::Store {
       return std::nullopt;
     }
     state->store.cas().check_live();
-    checkAtExit(state);
+    tookPath();
     state->store.touchRoot(*id, false);
     return id;
   }
@@ -448,8 +439,7 @@ struct TarmacStore : nix::Store {
                                : pathRecord(path).has_value();
   }
 
-  // the base runs queryPathInfo per path on a thread pool, which reads,
-  // hashes and parses every .drv
+  // the base would read and parse every .drv through queryPathInfo
   auto queryValidPaths(const nix::StorePathSet &paths,
                        nix::SubstituteFlag /*maybeSubstitute*/)
       -> nix::StorePathSet override {
@@ -489,7 +479,7 @@ struct TarmacStore : nix::Store {
     }
     if (res) {
       state->store.cas().check_live();
-      checkAtExit(state);
+      tookPath();
     }
     return res;
   }
@@ -517,8 +507,8 @@ struct TarmacStore : nix::Store {
     state->store.registerRoot(rec.root_id, rec.root_type == 'd');
     metaPut(kPathPrefix, info.path, rec.encode());
     // commit promptly, the writer flock blocks other eval workers
-    state->store.cas().commit();
-    checkAtExit(state);
+    state->store.commit();
+    tookPath();
   }
 
   void addToStore(const nix::ValidPathInfo &info, nix::Source &source,
@@ -581,8 +571,8 @@ struct TarmacStore : nix::Store {
       const auto id = state->store.putBlob(unparseDrv(*this, drv));
       state->store.registerRoot(id, false);
       metaPut(kDrvPrefix, drvPath, id);
-      state->store.cas().commit();
-      checkAtExit(state);
+      state->store.commit();
+      tookPath();
     }
     return drvPath;
   }

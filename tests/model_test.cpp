@@ -15,24 +15,21 @@
 #ifdef __linux__
 #include <sys/mman.h>
 
-// Nothing here crashes the machine, so nothing this test checks depends on
-// a sync reaching the disk: what a reopen must find, and what a drop
-// without sync may lose, is the same in the page cache. On a filesystem
-// whose journal is busy each sync waits for a commit, and the ~100k syncs
-// of a run were nearly all of its time, so they return at once here.
-// crash_test checks which syncs the cache issues.
-static unsigned long syncs = 0;
-extern "C" __attribute__((visibility("default"))) int fsync(int /*fd*/) {
-  syncs++;
-  return 0;
-}
+// Nothing here crashes the machine, so nothing this test checks can tell
+// whether a sync reached the disk: what a reopen finds, and what a drop
+// without sync loses, is the same in the page cache. The about 60,000
+// syncs of a run (the pack's fdatasync, liblmdb's msync) only wait for the
+// disk, so here they return at once. crash_test counts the index's real
+// flushes.
+static unsigned long fdatasyncs = 0;
+static unsigned long msyncs = 0;
 extern "C" __attribute__((visibility("default"))) int fdatasync(int /*fd*/) {
-  syncs++;
+  fdatasyncs++;
   return 0;
 }
 extern "C" __attribute__((visibility("default"))) int
 msync(void * /*addr*/, size_t /*len*/, int /*flags*/) {
-  syncs++;
+  msyncs++;
   return 0;
 }
 #endif
@@ -139,8 +136,8 @@ int main(int argc, char **argv) {
     assert(cas->get(hash, out) && out == data);
   }
 #ifdef __linux__
-  // the stubs above are the ones the cache called
-  assert(syncs > 0);
+  // the cache and liblmdb called the definitions above
+  assert(fdatasyncs > 0 && msyncs > 0);
 #endif
   printf("model test ok: %zu blobs\n", model.size());
   return 0;

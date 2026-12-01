@@ -43,13 +43,13 @@ for c in "${clients[@]}"; do
   fd[$c]=$f
 done
 
-# whether PID exits within its bound, in ticks like tests/watchdog.cpp
+# whether PID exits within its bound: 1200 polls of 0.1 s
 exits() {
   for _ in $(seq 1200); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done
   ! kill -0 "$1" 2>/dev/null
 }
 
-# client C's answer to its Nth query, bounded in ticks like tests/watchdog.cpp
+# client C's answer to its Nth query, waited for at most 600 polls of 0.1 s
 answer() {
   echo "$hash" >&"${fd[$1]}"
   for _ in $(seq 600); do

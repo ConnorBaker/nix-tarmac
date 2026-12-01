@@ -10,6 +10,7 @@
 #include <nix/util/logging.hh>
 #include <nix/util/users.hh>
 
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <map>
@@ -22,7 +23,6 @@
 
 struct Ctx {
   std::mutex mutex; // single writer; reads are lock-free
-  std::once_flag exitChecked; // plugin/store.cc checkAtExit
   std::string dir;
   TreeStore store;
 
@@ -41,7 +41,13 @@ struct Ctx {
     return PackCas::open(dir);
   }
 
-  void poison(std::string_view why) { store.cas().poison(why); }
+  void poison(std::string_view why) {
+    if (const int err = store.cas().poison(why); err != 0) {
+      nix::warn("nix-tarmac: the cache's mark for a reset was not created "
+                "and flushed: %s",
+                std::strerror(err));
+    }
+  }
 
   static auto defaultDir() -> std::string {
     return (nix::getCacheDir() / "tarmac").string();
@@ -51,11 +57,25 @@ struct Ctx {
       -> std::shared_ptr<Ctx> {
     static std::mutex mutex;
     static std::map<std::string, std::shared_ptr<Ctx>> instances;
+    static std::map<std::string, std::shared_ptr<Ctx>> stores;
     const std::scoped_lock lock(mutex);
-    // tarmac://<dir>/ and the fetcher's <dir> are one cache
-    auto &ctx = instances[PackCas::cache_key(dir)];
+    auto &ctx = instances[dir];
     if (!ctx) {
-      ctx = std::make_shared<Ctx>(dir);
+      // a new spelling: `stores` holds one store per resolved directory,
+      // so that tarmac://<dir>/ and the fetcher's <dir> share one. What
+      // else is at the path is replaced, as PackCas::open would
+      std::error_code err;
+      std::filesystem::create_directories(dir, err);
+      if (err) {
+        std::filesystem::remove_all(dir, err);
+        std::filesystem::create_directories(dir);
+      }
+      const std::string key = std::filesystem::canonical(dir).string();
+      auto &store = stores[key];
+      if (!store) {
+        store = std::make_shared<Ctx>(key);
+      }
+      ctx = store;
     }
     return ctx;
   }

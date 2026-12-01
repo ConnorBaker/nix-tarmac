@@ -62,6 +62,7 @@ public:
   }
   auto hasTree(const std::string &tree_id) -> bool;
   void sync();
+  void commit(); // see PackCas::commit()
   auto cas() -> PackCas & { return *cas_; }
 
   // blob roots keep a single object alive without a tree walk
@@ -78,7 +79,9 @@ public:
 private:
   void mark_live(const std::string &root,
                  std::unordered_set<std::string> &live);
-  auto expire_roots(std::string_view prefix, uint64_t now) -> size_t;
+  // the roots past their TTL, which `remove` deletes
+  auto expire_roots(std::string_view prefix, uint64_t now, bool remove = true)
+      -> size_t;
   void flush_touches();
 
   std::unique_ptr<PackCas> cas_;
@@ -93,12 +96,23 @@ private:
 struct IngestResult {
   std::string root;
   uint64_t files = 0;
+  // newest member mtime: Nix's lastModified of an archive
+  int64_t last_modified = 0;
 };
 
 // consumes and frees the archive; caller opened it (file, memory, stream)
 auto ingest_archive(TreeStore &store, struct archive *arc) -> IngestResult;
 auto ingest_tarball_file(TreeStore &store, const std::string &path)
     -> IngestResult;
+// Writes an archive with fill(fd) into a file in spool_dir that has no
+// name, then ingests it. The pack writer, which excludes every other
+// process's writes and opens of the cache, is never held while fill runs
+// (a download), only for the ingest that follows; so is `writer`, which
+// serializes this process's writers to store. Its errors call the
+// archive `name`.
+auto ingest_spooled(TreeStore &store, const std::string &spool_dir,
+                    const std::string &name, std::mutex &writer,
+                    const std::function<void(int)> &fill) -> IngestResult;
 
 class TreeWalker {
 public:

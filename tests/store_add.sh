@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
 # usage: store_add.sh NIX PLUGIN_DIR WORK_DIR
-# The evaluator adds files to a tarmac:// store through addToStoreFromDump:
-# builtins.toFile and a non-recursive builtins.path as flat dumps, a
-# recursive builtins.path as a NAR. Each store path is the content address of
-# what the plugin restored into memory, so it must equal the path a read-only
-# evaluation computes, and the flat files must read back.
+# Files the evaluator adds through addToStoreFromDump, flat and NAR, must get
+# the store path a read-only evaluation computes, and read back.
 set -euo pipefail
 
 nixbin=$1
