@@ -4,6 +4,7 @@
   newScope,
   fetchFromGitHub,
   nixVersions,
+  runCommand,
   symlinkJoin,
 }:
 lib.makeScope newScope (
@@ -103,5 +104,12 @@ lib.makeScope newScope (
       nix = nixVersions.latest;
       plugin = self.default;
     };
+
+    # tests/after_reset.sh in the build sandbox, under the default plugin's Nix
+    after-reset = runCommand "nix-tarmac-after-reset" { nativeBuildInputs = [ nixVersions.latest ]; } ''
+      export HOME=$TMPDIR
+      bash ${./tests/after_reset.sh} ${self.default}/lib/nix/plugins $TMPDIR/work
+      touch $out
+    '';
   }
 )

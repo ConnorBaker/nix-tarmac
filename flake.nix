@@ -67,13 +67,14 @@
           inherit (scope) tests;
           inherit (scope) plugin-dispatcher;
         }
-        // nixpkgs.lib.optionalAttrs nixpkgs.legacyPackages.${system}.stdenv.hostPlatform.isLinux {
+        // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system) {
           # strace
           inherit (scope) one-cache;
           # run on Linux only so far
           inherit (scope) fetch-tree eval-store;
           # a local HTTP server in the build sandbox
           inherit (scope) fetch-error;
+          inherit (scope) after-reset;
         }
       );
 
