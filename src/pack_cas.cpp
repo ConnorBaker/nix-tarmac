@@ -79,10 +79,17 @@ constexpr const char *kMarker = "unsynced";
 }
 
 void mdb_check(int res, const char *what) {
-  // lmdb.h: the index is damaged, or in a format this LMDB does not read
-  if (res == MDB_INVALID || res == MDB_CORRUPTED || res == MDB_PAGE_NOTFOUND ||
-      res == MDB_VERSION_MISMATCH) {
+  // lmdb.h: the index is damaged
+  if (res == MDB_INVALID || res == MDB_CORRUPTED || res == MDB_PAGE_NOTFOUND) {
     throw CorruptError(std::string(what) + ": " + mdb_strerror(res));
+  }
+  // lmdb.h: "the version of the LMDB library doesn't match the version that
+  // created the database environment"; the index itself may be sound
+  if (res == MDB_VERSION_MISMATCH) {
+    throw std::runtime_error(
+        std::string(what) + ": " + mdb_strerror(res) +
+        " (the cache index was written by another LMDB build: use that "
+        "build, or remove the cache directory to start a new cache)");
   }
   if (res != MDB_SUCCESS) {
     throw std::runtime_error(std::string(what) + ": " + mdb_strerror(res));

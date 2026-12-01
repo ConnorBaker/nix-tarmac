@@ -70,9 +70,10 @@ a system error, in an open or in a write: the process that met the
 failure marks the cache and writes no more to it, and the next open
 wipes it. If the mark cannot be created the error says so and the
 cache stays. An open that fails for any other reason (no file
-descriptors, no permission, a damage that LMDB reports as something
-else) leaves the cache alone and names its directory in the error,
-and removing that directory is a cure if the error stays.
+descriptors, no permission, an index written by another LMDB build, a
+damage that LMDB reports as something else) leaves the cache alone and
+names its directory in the error, and removing that directory is a
+cure if the error stays.
 
 ## Eval store
 
