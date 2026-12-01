@@ -34,7 +34,7 @@ Base `main` commit: `7b58282f9b0d382598b5beddea7325a8fa4fb663`
 | 22 | `store-fail-at-exit-after-reset` | `999adaf4baa33a4217a1efbbbe4891f46baa3e03` | #67 | #62 | store: fail at exit when a reset replaced the cache a path came from |
 | 23 | `store-boot-marker-unsynced-eval-commits` | `dd7128ec1546b050b8afe7b0a9d0eaf4ca00e332` | #69 | #53, #54, #63 | an eval-only cache commits without a sync, after a marker naming the boot |
 
-#57 and #69 both add `PackCas::commit()`. Merge 23 keeps both: an eval-only cache on a system with a boot identity takes #69's path, and every other cache takes #57's (the pack synced, the index's meta page not). The same merge also makes a failed directory sync or marker write end the batch the way a failed pack sync does, and makes `commit()` refuse writes on a poisoned handle the way `sync()` does. No single draft has these changes; they are offered as follow-up G9 once the drafts they join have landed.
+#57 and #69 both add `PackCas::commit()`. Merge 23, then G8, keep both: on a system with a boot identity a commit takes #69's path (the marker, no wait for the disk), and without one it takes #57's (the pack synced, the index's meta page not). The union also has three more changes: a failed directory sync or marker write ends the batch the way a failed pack sync does; `commit()` refuses writes on a poisoned handle the way `sync()` does; and the directory is synced through the descriptor the packs are opened by, not by path. No single draft has these changes; they are offered as follow-up G9 once the drafts they join have landed.
 
 ## Merged follow-ups
 
@@ -42,15 +42,23 @@ Each follow-up is a draft stacked on the draft named, restoring behaviour the ea
 
 | Merge order | Branch | Head sha merged | Follow-up | Stacked on | Description |
 | --- | --- | --- | --- | --- | --- |
-| 24 | - | `39e66fbe4e1dd6f60ae6a4de665b79fe5ed525fd` | G1 | #66 | a lookup by hash part refuses a path of a replaced cache; C API check |
-| 25 | - | `c831d0b6c59d2eccc31c8620b13bf864fbe5ce13` | G3 | #47 | test: the pack is on disk before an index names it |
-| 26 | - | `07af9e33fb1f83393a717c27e35c15b881359335` | G4 | #54 | an index written by another LMDB build keeps the cache and names the remedy |
-| 27 | - | `26d22389cc324ebc09f6b38bc9cbb82d418631b0` | G6 | #45 | one-cache: a symlinked cache reset during the run |
-| 28 | - | `69dfff33bdcb79d1f58d5bb5cf2f2c6bcee297ab` | G2 | #64 | a reset says why, on stderr and in the system log; the `tests-clang` check |
+| 24 | `store-refuse-hash-part-after-reset` | `39e66fbe4e1dd6f60ae6a4de665b79fe5ed525fd` | G1 (#71) | #66 | a lookup by hash part refuses a path of a replaced cache; C API check |
+| 25 | `tests-pack-fdatasynced-before-index` | `c831d0b6c59d2eccc31c8620b13bf864fbe5ce13` | G3 (#73) | #47 | test: the pack is on disk before an index names it |
+| 26 | `pack-cas-keep-cache-other-lmdb-build` | `07af9e33fb1f83393a717c27e35c15b881359335` | G4 (#70) | #54 | an index written by another LMDB build keeps the cache and names the remedy |
+| 27 | `one-cache-check-symlinked-reset` | `26d22389cc324ebc09f6b38bc9cbb82d418631b0` | G6 (#72) | #45 | one-cache: a symlinked cache reset during the run |
+| 28 | - | `69dfff33bdcb79d1f58d5bb5cf2f2c6bcee297ab` | G2 (first tip) | #64 | a reset says why; replaced by merge 32 |
+| 29 | - | `18cab94d1ff6f66b4fb803f034c09b2f0dfc5083` | G8 | #69 | every cache commits without a sync behind the boot marker |
+| 30 | `readme-one-handle-per-cache` | `00efd15ea598eac774c16a2ac77c1bba0c88ac92` | G11 (#75) | #45 | README: when two paths to a cache share one handle |
+| 31 | `tests-cloexec-after-compaction` | `8b3567579fe4f7409393341a865d3982151ba0a9` | G14 (#74) | #50 | cloexec_test probes once a compaction has mapped its pack |
+| 32 | - | `b89bb41b64612b3fb78f5bffdb04de70263d5c38` | G2 | #64 | a reset says why, on stderr and in the system log; a failed poison step is logged; the `tests-clang` check |
+| 33 | - | `1bf2ae2a66f66b5039896ad8bcca155d87e4a748` | G5 | merge of #71 into #67 | the exit check keeps a failing process's status |
+| 34 | - | `fb0e5353579ce7254b42ff0e67a73ba163873319` | G10 | #63 | open() opens the directory a symlinked cache path names |
+
+An opener without a boot identity that finds a marker throws and leaves the cache (#69, G8), where the earlier integration reset it: a reset there could remove a store that another process is using.
 
 ## Not merged yet
 
-- G5 (the exit check keeps a nonzero status, on #67), G8 (the whole-cache boot marker, on #69), G9 (above): merged when ready.
+- G16 (#59's eval-store check counts no flush behind the marker): merged when ready.
 - G7 (plugin-git check under the git-pinned Nix): waits on upstream's nix-git bump.
 
 Dropped from the earlier integration: `nix-git-re2c` (#43's nixpkgs gives nix-expr re2c).
