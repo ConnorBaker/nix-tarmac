@@ -811,7 +811,8 @@ struct PackCas::Impl {
   // handle of a cache that a reset removed cannot mark the new one, and
   // the file and then the directory are flushed, as fsync(2) asks for a
   // new name. Returns 0, or the errno of one of the four calls that
-  // failed, which also goes to the system log.
+  // failed, which also goes to the system log unless it is a removed
+  // cache's ENOENT.
   [[nodiscard]] auto poison(std::string_view why) const noexcept -> int {
     const auto said = [this](int err) {
       if (err != 0) {
@@ -823,7 +824,9 @@ struct PackCas::Impl {
     };
     const int fd = open_at(dir_fd, "poison", O_WRONLY | O_CREAT | O_CLOEXEC);
     if (fd < 0) {
-      return said(errno);
+      // ENOENT: a reset removed this handle's cache, and nothing is left
+      // to mark
+      return errno == ENOENT ? ENOENT : said(errno);
     }
     char newline = '\n';
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): writev reads it

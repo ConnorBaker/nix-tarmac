@@ -24,6 +24,9 @@ static std::string logged;
 
 #ifdef __linux__
 #include <sys/syscall.h>
+#include <sys/wait.h>
+
+#include <string_view>
 
 static void log_message(const char *format, va_list args) {
   char *message = nullptr;
@@ -63,6 +66,35 @@ extern "C" __attribute__((visibility("default"))) int fsync(int fd) {
     return -1;
   }
   return static_cast<int>(syscall(SYS_fsync, fd));
+}
+
+// interposes PackCas's openat() under libc's two names for it: the next
+// one of the name `poison` fails with fail_mark
+static int fail_mark = 0;
+static int opened_at(int dir, const char *name, int flags, va_list args) {
+  const mode_t mode = (flags & O_CREAT) != 0 ? va_arg(args, mode_t) : 0;
+  if (fail_mark != 0 && std::string_view(name) == "poison") {
+    errno = fail_mark;
+    fail_mark = 0;
+    return -1;
+  }
+  return static_cast<int>(syscall(SYS_openat, dir, name, flags, mode));
+}
+extern "C" int openat_plain(int, const char *, int, ...) __asm__("openat");
+extern "C" int openat_plain(int dir, const char *name, int flags, ...) {
+  va_list args;
+  va_start(args, flags);
+  const int res = opened_at(dir, name, flags, args);
+  va_end(args);
+  return res;
+}
+extern "C" int openat_large(int, const char *, int, ...) __asm__("openat64");
+extern "C" int openat_large(int dir, const char *name, int flags, ...) {
+  va_list args;
+  va_start(args, flags);
+  const int res = opened_at(dir, name, flags, args);
+  va_end(args);
+  return res;
 }
 #endif
 
@@ -141,6 +173,32 @@ int main(int argc, char **argv) {
     check(logged == "nix-tarmac: poisoning the cache " + dir +
                         "/unflushed failed: Input/output error\n",
           "the system log got: " + logged);
+    logged.clear();
+    fail_mark = EACCES;
+    check(cas->poison("why") == EACCES && fail_mark == 0, "no failed mark");
+    check(logged == "nix-tarmac: poisoning the cache " + dir +
+                        "/unflushed failed: Permission denied\n",
+          "the system log got: " + logged);
+  }
+  {
+    // another process resets the cache; its old handle's mark finds no
+    // directory, which is no failure to log
+    const std::string cache = dir + "/stale";
+    auto stale = PackCas::open(cache);
+    check(stale->poison("first") == 0, "no mark");
+    const pid_t pid = fork();
+    check(pid >= 0, "fork");
+    if (pid == 0) {
+      (void)PackCas::open(cache);
+      _exit(0);
+    }
+    int status = 0;
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "the reset in another process failed");
+    logged.clear();
+    check(stale->poison("again") == ENOENT, "the removed cache was marked");
+    check(logged.empty(), "the system log got: " + logged);
   }
 #endif
   printf("reset reason ok\n");
