@@ -1,7 +1,8 @@
 // On a system with a boot identity commit() waits for no disk, after a
 // marker that names the boot, in every cache, one a fetch stored in too;
 // an open that finds the marker of another boot empties the cache. Without
-// a boot identity commit() is sync().
+// a boot identity commit() syncs the pack before it commits, and leaves the
+// index's meta page to a later flush.
 #include "test_tmp.hpp"
 
 #include "pack_cas.hpp"
