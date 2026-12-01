@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # usage: after_reset.sh PLUGIN_DIR WORK_DIR
-# A nix has a cache open while another process resets it. A nix that does
-# not use the cache again exits 0; if its tarmac:// store handed out a path
-# of that cache, it says at exit, once, that the cache was reset. A write
-# that ends in the removed cache, and a lookup that finds its path there,
-# fail with the error that the cache was reset.
+# A nix has a cache open while another process resets it. If its tarmac://
+# store handed out a path of that cache, it says at exit, once, that the
+# cache was reset, and exits 1; if not, it exits 0. A write that ends in the
+# removed cache, and a lookup that finds its path there, fail with the error
+# that the cache was reset.
 # Each row is one nix on a cache of its own: it evaluates `taken`, runs
 # through builtins.exec a second nix that resets the cache, and evaluates
 # the rest.
@@ -62,11 +62,11 @@ apply() {
 }
 
 # row NAME WRITTEN EXPR SAID [STATUS PRINTS]: another process evaluates
-# WRITTEN first
+# WRITTEN first; STATUS is 1 if the nix says so and 0 if it does not
 row() {
   export cache=$work/$1
   apply "tarmac://$cache" "$2" >/dev/null
-  judge "$1" "${5:-0}" "${6-/nix/store/*}" "$4" apply "tarmac://$cache" "$3" --raw
+  judge "$1" "${5:-$4}" "${6-/nix/store/*}" "$4" apply "tarmac://$cache" "$3" --raw
 }
 
 # a path taken before the reset, at each place the store hands one out
@@ -85,14 +85,14 @@ row looked-file 'file "looked-file"' 'after null (file "looked-file")' 1 1 ''
 # the one the nix evaluates in and does not use again
 export cache=$work/two-stores
 apply "tarmac://$work/two-stores-from" 'file "two"' >/dev/null
-judge two-stores 0 '' 1 nix copy "${nixargs[@]}" "${unsafe[@]}" --impure \
+judge two-stores 1 '' 1 nix copy "${nixargs[@]}" "${unsafe[@]}" --impure \
   --eval-store "tarmac://$cache" \
   --from "tarmac://$work/two-stores-from" --to "tarmac://$work/two-stores-to" \
   --expr "with import $work/lib.nix; let path = file \"two\"; in after path path"
 
 # nix-instantiate, which buffers what it prints
 export cache=$work/instantiate
-judge instantiate 0 '/nix/store/*' 1 nix-instantiate --eval --read-write-mode --raw \
+judge instantiate 1 '/nix/store/*' 1 nix-instantiate --eval --read-write-mode --raw \
   --plugin-files "$plugin" "${unsafe[@]}" --store "tarmac://$cache" \
   -E "with import $work/lib.nix; let path = drv \"instantiate\"; in after path path"
 
