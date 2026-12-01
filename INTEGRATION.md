@@ -57,7 +57,7 @@ Each follow-up is a draft stacked on the draft named, restoring behaviour the ea
 | 36 | `tests-eval-store-count-under-boot-marker` | `d98cf516be5e7f3427906c1711c90af330afc114` | G16 (#78) | merge of #69 into #59 | eval-store counts no index flush per object behind the boot marker |
 | 37 | `pack-cas-open-symlinked-cache-dir` | `94959536cd5a701deb88776429b9507c9d06ad00` | G10 (#77) | #63 | open() opens the directory a symlinked cache path names, retrying the resolve while a reset races it |
 | 38 | `pack-cas-say-why-reset-drops-cache` | `3984f139c6d72eed701f147508cd16aaffe5ad59` | G2 (#79) | #64 | a reset says why, on stderr and in the system log; a failed poison step is logged; the `tests-clang` check |
-| 39 | - | `20ef6acb29a7af432380829bd80ee9ce58013fb9` | G8 | #69 | every cache commits without a sync behind the boot marker |
+| 39 | `store-commit-without-sync-every-cache` | `20ef6acb29a7af432380829bd80ee9ce58013fb9` | G8 (#80) | #69 | every cache commits without a sync behind the boot marker |
 
 Merge 35 is a commit of the union, not a merge: the G9 test glue.
 
