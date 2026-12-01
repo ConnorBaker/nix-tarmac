@@ -34,7 +34,7 @@ Base `main` commit: `7b58282f9b0d382598b5beddea7325a8fa4fb663`
 | 22 | `store-fail-at-exit-after-reset` | `999adaf4baa33a4217a1efbbbe4891f46baa3e03` | #67 | #62 | store: fail at exit when a reset replaced the cache a path came from |
 | 23 | `store-boot-marker-unsynced-eval-commits` | `dd7128ec1546b050b8afe7b0a9d0eaf4ca00e332` | #69 | #53, #54, #63 | an eval-only cache commits without a sync, after a marker naming the boot |
 
-#57 and #69 both add `PackCas::commit()`. Merge 23, then G8, keep both: on a system with a boot identity a commit takes #69's path (the marker, no wait for the disk), and without one it takes #57's (the pack synced, the index's meta page not). The union also has three more changes: a failed directory sync or marker write ends the batch the way a failed pack sync does; `commit()` refuses writes on a poisoned handle the way `sync()` does; and the directory is synced through the descriptor the packs are opened by, not by path. No single draft has these changes; they are offered as follow-up G9 once the drafts they join have landed.
+#57 and #69 both add `PackCas::commit()`. Merge 23, then G8, keep both: on a system with a boot identity a commit takes #69's path (the marker, no wait for the disk), and without one it takes #57's (the pack synced, the index's meta page not). That choice is G9(c). The union also has these changes, which no single draft has: (a) a failed directory sync or marker write ends the batch the way a failed pack sync does; (b) `commit()` refuses writes on a poisoned handle the way `sync()` does; (d) the directory is synced through the descriptor the packs are opened by, not by path; (e) commit_test runs with and without a boot id; (f) marker_test allows the directory sync before a handle's first unmarked commit; (g) a commit reports a failed flush before a replaced cache. They are offered as follow-up G9 once the drafts they join have landed.
 
 ## Merged follow-ups
 
@@ -58,15 +58,29 @@ Each follow-up is a draft stacked on the draft named, restoring behaviour the ea
 | 37 | `pack-cas-open-symlinked-cache-dir` | `94959536cd5a701deb88776429b9507c9d06ad00` | G10 (#77) | #63 | open() opens the directory a symlinked cache path names, retrying the resolve while a reset races it |
 | 38 | `pack-cas-say-why-reset-drops-cache` | `3984f139c6d72eed701f147508cd16aaffe5ad59` | G2 (#79) | #64 | a reset says why, on stderr and in the system log; a failed poison step is logged; the `tests-clang` check |
 | 39 | `store-commit-without-sync-every-cache` | `20ef6acb29a7af432380829bd80ee9ce58013fb9` | G8 (#80) | #69 | every cache commits without a sync behind the boot marker |
+| 40 | - | `1bb5597caebfc33c4b45d8257048917b01ef192f` | G9(e) | - | test glue: commit_test hides the boot id to run #57's count |
+| 41 | - | `c981b8819f02c4b7c1f7c2783d4deb3eb1374b80` | - | - | tests-clang builds with Clang 22 (llvmPackages_22), as the earlier integration's check did |
 
-Merge 35 is a commit of the union, not a merge: the G9 test glue.
+Rows 35, 40 and 41 are commits of the union, not merges. So is `78733c242552e4ecf8c03069af6f8c1ce5e6ca57`, G9(d), made after merge 23. G9(a), (b), (c) and (g) are in merge 23's resolution.
 
 Where a follow-up's later tip does not descend from its earlier one, the merge of the later tip resolves to the earlier merge's result plus the difference between the two tips.
 
 Deliberate changes from the earlier integration: an opener without a boot identity that finds a marker throws and leaves the cache (#69, G8), where the earlier integration reset it, because a reset there could remove a store that another process is using. The open-path resolve is retried while a reset races it (G10), where the earlier integration's `cache_key` threw.
 
+## Deploy effects
+
+Deploying this branch over the earlier integration changes the following on the farm:
+- An empty boot marker now resets its cache, where the earlier integration kept the cache. G8 writes the marker by rename, so new code never leaves one empty; an old cache holding one resets once.
+- Commits without a boot identity no longer flush the index's meta page (#57's form). Linux hosts have a boot identity and take the marker path.
+- Directories that an earlier reset left as `<dir>.reset.<pid>.<time>` are no longer swept (#63 removes only its own `<dir>.reset`). Remove them by hand once after deploy.
+- The fetcher's cache key is now "tarmac2" (upstream main), so each tarball is downloaded again once.
+- A tarball download is written to a file before it is ingested (#68), so the transfer no longer overlaps the ingest.
+- Until G17 is merged, a process that closes its store no longer syncs away a marker that a killed writer of this boot left. An unclean shutdown in that window empties the cache.
+
 ## Not merged
 
+- G17 (sync() without a batch flushes and removes a marker of this boot, on #80): pending.
+- G11b (the README sentence on a bind mount of a cache): held by the boundary.
 - G7 (plugin-git check under the git-pinned Nix): waits on upstream's nix-git bump.
 
 Dropped from the earlier integration: `nix-git-re2c` (#43's nixpkgs gives nix-expr re2c).
