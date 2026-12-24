@@ -404,13 +404,13 @@ struct PackCas::Impl {
 
   // writer state, valid while the flock is held. LMDB txns are bound
   // to one thread, so only the opener may join the batch.
-  MDB_txn *wtxn = nullptr;
-  std::thread::id writer_thread;
+  // Written owner first, read txn first: who sees a txn sees its owner.
+  std::atomic<MDB_txn *> wtxn = nullptr;
+  std::atomic<std::thread::id> writer_thread;
 
   [[nodiscard]] auto batch_txn() const -> MDB_txn * {
-    return (wtxn != nullptr && writer_thread == std::this_thread::get_id())
-               ? wtxn
-               : nullptr;
+    MDB_txn *txn = wtxn;
+    return writer_thread == std::this_thread::get_id() ? txn : nullptr;
   }
   uint64_t committed_end = 0; // pack size covered by committed index
   uint64_t end = 0;           // pack size including current batch
@@ -578,16 +578,15 @@ struct PackCas::Impl {
   void begin_batch() {
     lock_writer();
     try {
-      begin_write(env, &wtxn);
+      MDB_txn *txn = nullptr;
+      begin_write(env, &txn);
       writer_thread = std::this_thread::get_id();
-      auto mapping = live_pack(wtxn);
+      wtxn = txn;
+      auto mapping = live_pack(txn);
       end = committed_end = mapping->file_size();
       mapping->size = end;
     } catch (...) {
-      if (wtxn != nullptr) {
-        mdb_txn_abort(wtxn);
-        wtxn = nullptr;
-      }
+      mdb_txn_abort(wtxn.exchange(nullptr)); // none if begin_write threw
       unlock_writer();
       check_live();
       throw;
@@ -637,7 +636,7 @@ struct PackCas::Impl {
       abort_batch();
       throw;
     }
-    const int res = commit_txn(env, std::exchange(wtxn, nullptr), !marking);
+    const int res = commit_txn(env, wtxn.exchange(nullptr), !marking);
     // the mark of a failed flush is made before another writer can sync
     try {
       check_flush(res, "txn_commit");
@@ -765,10 +764,7 @@ struct PackCas::Impl {
   }
 
   void abort_batch() {
-    if (wtxn != nullptr) {
-      mdb_txn_abort(wtxn);
-      wtxn = nullptr;
-    }
+    mdb_txn_abort(wtxn.exchange(nullptr)); // none after a commit
     // drop appended-but-uncommitted bytes; we still hold the flock
     auto mapping = current();
     if (ftruncate(mapping->pack_fd, static_cast<off_t>(committed_end)) == 0) {
@@ -1308,9 +1304,8 @@ void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
       mdb_check(mdb_put(txn, impl.blobs, &new_key, &new_val, 0), "mdb_put");
     }
     impl.write_gen(txn, gen + 1);
-    impl.check_flush(
-        commit_txn(impl.env, std::exchange(impl.wtxn, nullptr), true),
-        "txn_commit");
+    impl.check_flush(commit_txn(impl.env, impl.wtxn.exchange(nullptr), true),
+                     "txn_commit");
     // the index names the new pack now: a failed flush must not remove it
     close(new_fd);
     new_fd = -1;
@@ -1329,7 +1324,7 @@ void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
       unlinkat(impl.dir_fd, new_name.c_str(), 0);
     }
     // not abort_batch(): the sweep appends to no pack, so there is none to cut
-    mdb_txn_abort(std::exchange(impl.wtxn, nullptr));
+    mdb_txn_abort(impl.wtxn.exchange(nullptr));
     impl.unlock_writer();
     impl.check_live();
     throw;
