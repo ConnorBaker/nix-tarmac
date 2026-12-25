@@ -720,8 +720,8 @@ struct PackCas::Impl {
     return text.substr(0, text.find('\n'));
   }
 
-  // The marker is on disk before it gets the name that a batch trusts. The
-  // last rename needs no flush, as open() judges both names.
+  // The marker is on disk before it gets the name that a batch trusts. open()
+  // judges both names; an older plugin only the last, so that is flushed too.
   void mark_unsynced() const {
     if (read_mark(kMarker) == boot) {
       return;
@@ -738,7 +738,8 @@ struct PackCas::Impl {
     close(fd);
     if (!written || renameat(dir_fd, tmp.c_str(), dir_fd, kNewMarker) < 0 ||
         fsync(dir_fd) < 0 ||
-        renameat(dir_fd, kNewMarker, dir_fd, kMarker) < 0) {
+        renameat(dir_fd, kNewMarker, dir_fd, kMarker) < 0 ||
+        fsync(dir_fd) < 0) {
       sys_err("mark " + dir);
     }
   }

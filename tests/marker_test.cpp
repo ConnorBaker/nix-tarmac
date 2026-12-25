@@ -127,10 +127,10 @@ void marked(const std::string &dir) {
 }
 
 // The marker's file is synced, renamed to a name that no batch trusts, and
-// its directory synced, before it gets its own name and the commit is made,
-// which flushes neither pack nor index; then a commit outside
-// a batch flushes the index again. sync() flushes pack, then index, then
-// removes the marker.
+// its directory synced, before it gets its own name; the directory is synced
+// once more, for older plugins, and the commit is made, which flushes neither
+// pack nor index; then a commit outside a batch flushes the index again.
+// sync() flushes pack, then index, then removes the marker.
 void order(const std::string &dir) {
   auto cas = PackCas::open(dir);
   (void)cas->put("first");
@@ -138,7 +138,7 @@ void order(const std::string &dir) {
   logging = true;
   cas->batch([] {});
   logging = false;
-  assert(calls == "frdr");
+  assert(calls == "frdrd");
   (void)cas->put("second");
   calls.clear();
   logging = true;
@@ -178,7 +178,7 @@ void after_fetch(const std::string &dir) {
   logging = true;
   cas->batch([] {});
   logging = false;
-  assert(calls == "frdr");
+  assert(calls == "frdrd");
   {
     auto other = PackCas::open(dir);
     (void)other->put("synced elsewhere");
@@ -229,7 +229,7 @@ void unproven(const std::string &dir) {
   logging = true;
   cas->batch([] {});
   logging = false;
-  assert(calls == "frdr" && line_of(marker) == line_of(kBootId));
+  assert(calls == "frdrd" && line_of(marker) == line_of(kBootId));
 }
 
 // A power cut may leave the marker under the name it had when it was put on
