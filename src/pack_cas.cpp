@@ -166,6 +166,18 @@ private:
   MDB_txn *txn_;
 };
 
+// The one way to commit: with a flush or without, whatever the commit before
+// had. lmdb.h: "This flag may be changed at any time"; it is, under the txn's
+// write lock. The txn is freed, committed or not.
+auto commit_txn(MDB_env *env, MDB_txn *txn, bool flush) -> int {
+  if (const int res = mdb_env_set_flags(env, MDB_NOSYNC, flush ? 0 : 1);
+      res != MDB_SUCCESS) {
+    mdb_txn_abort(txn);
+    return res;
+  }
+  return mdb_txn_commit(txn);
+}
+
 // commits or aborts an owned write txn; joins an open batch txn instead
 class WriteTxn {
 public:
@@ -187,14 +199,8 @@ public:
   [[nodiscard]] auto get() const -> MDB_txn * { return txn_; }
   // LMDB's result: a caller checks it with Impl::check_flush
   [[nodiscard]] auto commit() -> int {
-    if (owned_) {
-      // synced, whatever a batch's commit set before
-      mdb_check(mdb_env_set_flags(env_, MDB_NOSYNC, 0), "env_set_flags");
-      MDB_txn *txn = txn_;
-      txn_ = nullptr;
-      return mdb_txn_commit(txn);
-    }
-    return MDB_SUCCESS;
+    return owned_ ? commit_txn(env_, std::exchange(txn_, nullptr), true)
+                  : MDB_SUCCESS;
   }
 
 private:
@@ -631,12 +637,7 @@ struct PackCas::Impl {
       abort_batch();
       throw;
     }
-    // lmdb.h: "This flag may be changed at any time"; it is, under the
-    // write txn of each commit
-    mdb_check(mdb_env_set_flags(env, MDB_NOSYNC, marking ? 1 : 0),
-              "env_set_flags");
-    const int res = mdb_txn_commit(wtxn);
-    wtxn = nullptr; // freed by LMDB, committed or not
+    const int res = commit_txn(env, std::exchange(wtxn, nullptr), !marking);
     // the mark of a failed flush is made before another writer can sync
     try {
       check_flush(res, "txn_commit");
@@ -1094,7 +1095,7 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
     mdb_txn_abort(txn);
     throw;
   }
-  impl->check_flush(mdb_txn_commit(txn), "txn_commit");
+  impl->check_flush(commit_txn(impl->env, txn, true), "txn_commit");
 
   // the lock of the directory whose packs are cleaned up below
   impl->lock_fd = open_at(impl->dir_fd, "lock", O_RDWR | O_CREAT | O_CLOEXEC);
@@ -1307,11 +1308,9 @@ void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
       mdb_check(mdb_put(txn, impl.blobs, &new_key, &new_val, 0), "mdb_put");
     }
     impl.write_gen(txn, gen + 1);
-    // flushed, whatever a batch's commit set before
-    mdb_check(mdb_env_set_flags(impl.env, MDB_NOSYNC, 0), "env_set_flags");
-    // LMDB frees the txn even when the commit fails
-    impl.check_flush(mdb_txn_commit(std::exchange(impl.wtxn, nullptr)),
-                     "txn_commit");
+    impl.check_flush(
+        commit_txn(impl.env, std::exchange(impl.wtxn, nullptr), true),
+        "txn_commit");
     // the index names the new pack now: a failed flush must not remove it
     close(new_fd);
     new_fd = -1;
