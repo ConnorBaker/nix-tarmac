@@ -1,10 +1,12 @@
 # The `integration` branch
 
-This branch is upstream `main` (Mic92/nix-tarmac) with this fork's open draft pull requests merged into it, one `git merge --no-ff` per head, in the order below, then the follow-up drafts that restore behaviour the earlier integration had. It is what the farm builds and runs; it is not meant to go upstream as a whole. Each draft goes upstream on its own.
+This branch is upstream `main` (Mic92/nix-tarmac) with this fork's draft pull requests merged into it, one `git merge --no-ff` per head, in the order below, then the follow-up drafts that restore behaviour the earlier integration had. It is what the farm builds and runs; it is not meant to go upstream as a whole.
 
 A stacked draft is merged once, at the top of its stack; the drafts it carries are named in "Carries". When two drafts touch the same lines, the merge of the later one resolves it, and that merge commit's message names the files.
 
-Base `main` commit: `7b58282f9b0d382598b5beddea7325a8fa4fb663`
+Base `main` commit: `7b58282f9b0d382598b5beddea7325a8fa4fb663`; `dd45a30fd9` (Nix 2.37) is merged on top.
+
+Rows 1 to 42 are the history; "What became of each row" says what of them is still here.
 
 ## Merged drafts
 
@@ -34,7 +36,7 @@ Base `main` commit: `7b58282f9b0d382598b5beddea7325a8fa4fb663`
 | 22 | `store-fail-at-exit-after-reset` | `999adaf4baa33a4217a1efbbbe4891f46baa3e03` | #67 | #62 | store: fail at exit when a reset replaced the cache a path came from |
 | 23 | `store-boot-marker-unsynced-eval-commits` | `dd7128ec1546b050b8afe7b0a9d0eaf4ca00e332` | #69 | #53, #54, #63 | an eval-only cache commits without a sync, after a marker naming the boot |
 
-#57 and #69 both add `PackCas::commit()`. Merge 23, then G8, keep both: on a system with a boot identity a commit takes #69's path (the marker, no wait for the disk), and without one it takes #57's (the pack synced, the index's meta page not). That choice is G9(c). The union also has these changes, which no single draft has: (a) a failed directory sync or marker write ends the batch the way a failed pack sync does; (b) `commit()` refuses writes on a poisoned handle the way `sync()` does; (d) the directory is synced through the descriptor the packs are opened by, not by path; (e) commit_test runs with and without a boot id; (f) marker_test allows the directory sync before a handle's first unmarked commit; (g) a commit reports a failed flush before a replaced cache. They are offered as follow-up G9 once the drafts they join have landed.
+#57 and #69 both added `PackCas::commit()`, which is `batch()` since #88. Both are kept: on a system with a boot identity a batch takes #69's path (the marker, no wait for the disk), and without one it takes #57's (the pack synced, the index's meta page not). That choice is G9(c). The union also has these changes, which no single draft has: (a) a failed directory sync or marker write ends the batch the way a failed pack sync does; (b) `batch()` refuses writes on a poisoned handle the way `sync()` does; (d) the directory is synced through the descriptor the packs are opened by, not by path; (e) commit_test runs with and without a boot id; (f) marker_test allows the directory sync before a handle's first unmarked commit; (g) a commit reports a failed flush before a replaced cache.
 
 ## Merged follow-ups
 
@@ -70,21 +72,64 @@ Deliberate changes from the earlier integration: an opener without a boot identi
 
 ## Deploy effects
 
+When the hosts switch, and also when they roll back, end the running evaluators and restart the daemon: a process with an older plugin should not use a cache beside one with this. Older plugins trust a marker before it is on disk, and make a missing pack again, empty.
+
+The merge of 2026-12-25 changes the following:
+- A due collection (once a day) waits for the writer lock even if nothing has expired. While it runs, other processes cannot open the cache or write to it; the walk over the kept trees is now part of that.
+- A large tarball is one batch: until it is committed, other processes cannot open the cache or write to it. The download is not part of that.
+- A marker that a killed process left as `unsynced.new` resets its cache at the next boot, unless a handle closed or synced the cache in between.
+- A program that uses Nix through its C API and does not load libnixfetchers itself gets no Tarmac (since main's Nix 2.37 support). It prints `nix-tarmac: failed to load '.../nix-tarmac.so': ... undefined symbol ... falling back to the builtin fetcher` and goes on; opening a `tarmac://` store then fails with `don't know how to open Nix store with scheme 'tarmac'`.
+
 Deploying this branch over the earlier integration changes the following on the farm:
 - An empty boot marker now resets its cache, where the earlier integration kept the cache. G8 writes the marker by rename, so new code never leaves one empty; an old cache holding one resets once.
 - Commits without a boot identity no longer flush the index's meta page (#57's form). Linux hosts have a boot identity and take the marker path.
 - Directories that an earlier reset left as `<dir>.reset.<pid>.<time>` are no longer swept (#63 removes only its own `<dir>.reset`). Remove them by hand once after deploy.
-- The fetcher's cache key is now "tarmac2" (upstream main), so each tarball is downloaded again once.
+- The fetcher's cache key is now "tarmac2" (upstream main), so each tarball is downloaded again once. A zip now has Nix's narHash: a lock entry that the older plugin wrote for a zip with executables or symlinks has to be updated. `fetchTree` also gives `lastModified`.
 - A cache that cannot be renamed (a mount point, a parent that is not writable) is not emptied in place; the earlier integration did not do so either. After damage, or a power cut or a reboot with the boot marker there, every open fails until somebody removes the directory, or what is in it, while no process uses it.
 - A tarball download is written to a file before it is ingested (#68), so the transfer no longer overlaps the ingest.
 
+## Merged bundles
+
+Merged on 2026-12-25. The branch's own commits before them are on the boot marker, resets and missing packs; those after them join the bundles with these. Where a bundle and its source draft differ, the bundle's form is the one here.
+
+| Merge order | Branch | Head sha merged | Bundle | Carries |
+| --- | --- | --- | --- | --- |
+| 43 | `bundle-small-fixes` | `72adb65b93f310e6ba0d704284a3764b680de7af` | #86 | #31 #41 #42 #45 #48 #50 #75 |
+| 44 | `bundle-fetch-tree-check` | `a5a4cd63f4cab5b6e94af7ef120175b3b788a6bd` | #87 | #43 #55 |
+| 45 | `bundle-write-batch` | `92f88d396326a7ebebdc2f44ba7b381a51887f57` | #88 | #44 #47 #57 #60 #61 |
+| 46 | `bundle-gc-lock` | `01b077fa81c7b56031fb902c8b270993b541f410` | #89 | #40 #46 #49 |
+
+## What became of each row
+
+| Rows | Source | Now | Why |
+| --- | --- | --- | --- |
+| rows 1, 4, 5, 12 | #31 #41 #42 #50 | replaced by #86 | same behaviour, less code; the dead-reader and close-on-exec tests stay |
+| rows 8, 30 | #45 #75 | replaced by #86 | one map by the resolved directory. What is at a cache's path and is no directory is an error, no longer replaced |
+| row 18 (its #48) | #48 | stays | the download goes to a file first (#68), which reports the download's error as #86 does |
+| row 6 | #43 | replaced by #87 | a newer nixpkgs |
+| row 17 (its #55) | #55 | replaced by #87 | `fetch-tree` runs under every Nix; the warm read and the listings stay as `fetch-tree-warm` |
+| rows 2, 14 | #39 #52 | replaced by main | main has both; `readTree` still refuses a bad name |
+| rows 7, 10 | #44 #47 | replaced by #88 | same behaviour; here the directory's descriptor is also the one the marker and the resets use |
+| row 15 | #61 | replaced by #88 | an ingest is one batch: no pieces, so nothing to root in between; its test went. A large ingest holds the writer lock to its end |
+| row 20 (its #60) | #60 | changed by #88 | a batch that fails is dropped, also where its caller had opened it |
+| rows 17 (its #57), 36 | #57 #78 | changed by #88 | `batch()` instead of `commit()`; the tests count the same flushes |
+| rows 23, 39, 42 | #69 #80 #81 | changed | a `batch()` takes the marker's path; a fetch ends in `sync()`, which makes no marker; the marker's name is proven before it is trusted |
+| row 3 | #40 | replaced by #89 | same behaviour; its test stays |
+| row 9 | #46 | changed by #89 | the keep-set is decided in the batch that sweeps. A due pass (once a day) takes the writer lock even if nothing has expired; that test went |
+| row 11 | #49 | replaced by #89 | touched roots in one transaction; broken roots go in the sweep's |
+| rows 20, 28, 32, 38 | #53 #54 #63 #64 #79 | changed | a failed flush of the pack marks the cache too; a cache is reset only by a rename, never emptied in place, and loses its index first; a missing pack is damage |
+| rows 19, 21, 22, 33 | #62 #66 #67 #76 | stay | - |
+| row 24 | #71 | changed by main | the plugin is no longer linked against Nix's libraries, so a C API client has to load libnixfetchers itself, as the check's client now does; see "Deploy effects" |
+| rows 13, 16, 17, 18, 25, 26, 27, 31, 37 | #51 #65 #59 #68 #73 #70 #72 #74 #77 | stay | - |
+| rows 35, 40, 41 | glue | stay | - |
+| rows 29, 34 | - | - | superseded before |
+
 ## Not merged
 
+- #90 (do not hold the writer lock while downloading) and #91 (resets), drafts: not decided. #68 does #90's job here; its commit 41aa051d4 is taken.
 - G11b (the README sentence on a bind mount of a cache): held by the boundary.
 - G7 (plugin-git check under the git-pinned Nix): waits on upstream's nix-git bump.
 
 Dropped from the earlier integration: `nix-git-re2c` (#43's nixpkgs gives nix-expr re2c).
-
-The `integration: describe the merged drafts` commit only adds or updates this file and `maintainers/integration-status.sh`.
 
 `maintainers/integration-status.sh [remote]` compares each row with the remote: branch head, and whether that head is merged here.
