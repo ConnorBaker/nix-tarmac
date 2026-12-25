@@ -115,11 +115,8 @@ after an evaluator writing to it was killed, its cache directory starts
 empty, fetched trees in the shared cache included. A cache directory that
 cannot be renamed, a mount point or one under a parent that is not
 writable, is not emptied then: every open fails until you empty it, while
-no process uses it.
-
-A process opens each cache once, however its path is spelled and
-through any symlink to it: the fetcher and a `tarmac://` store on the
-same directory share it.
+no process uses it. A process opens each cache once, through a symlink
+too.
 
 ## Installation
 

@@ -100,9 +100,8 @@ void mdb_check(int res, const char *what) {
   }
 }
 
-// A process killed inside a read txn leaves its reader slot, and LMDB
-// reuses no page freed after that reader's snapshot, so the index grows
-// until MDB_MAP_FULL. Each write txn first clears dead readers' slots.
+// A process killed inside a read txn leaves its reader slot behind, and LMDB
+// reuses no page freed after that reader's snapshot.
 void begin_write(MDB_env *env, MDB_txn **txn) {
   mdb_check(mdb_reader_check(env, nullptr), "reader_check");
   mdb_check(mdb_txn_begin(env, nullptr, 0, txn), "txn_begin");
@@ -1075,17 +1074,13 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
   mdb_check(mdb_env_open(impl->env, idx_dir.c_str(),
                          MDB_NOMETASYNC | MDB_WRITEMAP | MDB_NOTLS, kFileMode),
             "env_open");
-  // LMDB opens its other fds with O_CLOEXEC but leaves it off the data
-  // file's, for a caller to close after fork() (lmdb.h, mdb_env_get_fd):
-  // without it each program the process execs holds data.mdb open
+  // LMDB sets close-on-exec on its other files, but not on the data file
   mdb_filehandle_t data_fd = -1;
   mdb_check(mdb_env_get_fd(impl->env, &data_fd), "env_get_fd");
-  // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): fcntl(2) is variadic
-  if (const int fd_flags = fcntl(data_fd, F_GETFD);
-      fd_flags < 0 || fcntl(data_fd, F_SETFD, fd_flags | FD_CLOEXEC) < 0) {
-    sys_err("set close-on-exec on " + idx_dir + "/data.mdb");
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+  if (fcntl(data_fd, F_SETFD, FD_CLOEXEC) < 0) {
+    sys_err("set close-on-exec on " + idx_dir);
   }
-  // NOLINTEND(cppcoreguidelines-pro-type-vararg)
   MDB_txn *txn = nullptr;
   begin_write(impl->env, &txn);
   uint64_t gen = 0;

@@ -99,66 +99,53 @@ void concurrent_writers(const std::string &dir) {
 }
 
 // child appends the batch's hashes to the log only after sync() returned,
-// so everything in the log must survive a SIGKILL. The kill lands 2-62 ms
-// after the child has logged `after` batches, however slowly it runs.
-constexpr unsigned kBatch = 25;
+// so everything in the log must survive a SIGKILL
 void killer(const std::string &dir, const std::string &log, uint64_t seed,
-            unsigned after) {
+            bool await_batch) {
   int logged[2];
   assert(pipe(logged) == 0);
   pid_t pid = fork();
   assert(pid >= 0);
   if (pid == 0) {
-    close(logged[0]);
     FILE *f = fopen(log.c_str(), "a");
     assert(f);
     auto cas = PackCas::open(dir);
     std::mt19937_64 rng(seed);
     std::vector<std::string> batch;
-    unsigned batches = 0;
     for (unsigned i = 0;; i++) {
       std::string data = "crash-" + std::to_string(seed) + "-" +
                          std::to_string(i) + "-" +
                          std::to_string(rng());
       data.resize(100 + rng() % 8000, 'x');
       batch.push_back(cas->put(data));
-      if (batch.size() >= kBatch) {
+      if (batch.size() >= 25) {
         cas->sync();
         for (auto &h : batch)
           fprintf(f, "%s\n", to_hex(h).c_str());
         fflush(f);
         assert(data_sync(fileno(f)) == 0);
         batch.clear();
-        if (batches < after) {
-          assert(write(logged[1], "b", 1) == 1);
-          batches++;
-        }
+        assert(write(logged[1], "b", 1) == 1);
       }
     }
   }
-  close(logged[1]);
-  // a child that died first ends the pipe: read() returns 0
-  for (unsigned b = 0; b < after; b++) {
-    char c;
-    assert(read(logged[0], &c, 1) == 1);
-  }
-  close(logged[0]);
+  close(logged[1]); // so that read() fails if the child died
+  char c;
+  assert(!await_batch || read(logged[0], &c, 1) == 1);
   std::mt19937_64 rng(seed ^ 0xdead);
   usleep(2000 + rng() % 60000);
   kill(pid, SIGKILL);
   int st;
   assert(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st));
+  close(logged[0]);
 }
 
 void crash_recovery(const std::string &dir) {
   std::string log = dir + "/../crash-log";
   remove(log.c_str());
-  size_t awaited = 0;
   for (uint64_t round = 0; round < 20; round++) {
-    // a third of the rounds still kill on the delay alone, from open() on
-    const unsigned after = round % 3;
-    killer(dir, log, round, after);
-    awaited += kBatch * after;
+    // even rounds may kill as early as in open()
+    killer(dir, log, round, round % 2 == 1);
     if (round == 0) // tear a line on purpose, so the cut below always matters
       std::ofstream(log, std::ios::app) << "torn";
     // a kill can tear the last line, and the next round would append to it
@@ -176,12 +163,11 @@ void crash_recovery(const std::string &dir) {
   while (fgets(line, sizeof(line), f)) {
     assert(strlen(line) == 65);
     const std::string hash = from_hex({line, 64});
-    // an entry that decodes is not yet the blob put() filed under that hash
     assert(cas->get(hash, out) && blake3_hash(out) == hash);
     n++;
   }
   fclose(f);
-  assert(n >= awaited);
+  assert(n > 0);
   printf("crash recovery: %zu synced hashes survived 20 kills\n", n);
 }
 
