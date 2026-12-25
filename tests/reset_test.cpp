@@ -19,6 +19,8 @@
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
+#include <fstream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -214,18 +216,36 @@ void stale_aside_removed(const std::string &dir) {
   assert(!std::filesystem::exists(dir + ".reset"));
 }
 
-// Where the cache cannot be renamed, here under a parent that is not
-// writable, a reset empties it in place and the open returns a new cache.
-// A process that may write anywhere renames it, and the row shows nothing.
-bool reset_in_place(const std::string &parent) {
+// whether the open of a damaged cache fails, says what the damage is, why it
+// was not reset and what to do, and leaves all of it there
+bool left_alone(const std::string &dir, const std::string &why) {
+  std::string error;
+  try {
+    (void)PackCas::open(dir);
+  } catch (const std::exception &err) {
+    error = err.what();
+  }
+  fprintf(stderr, "%s\n", error.c_str());
+  return error.starts_with("cache " + dir + ": the cache is marked") &&
+         error.contains(why) && error.contains("end the processes that use it") &&
+         std::filesystem::exists(dir + "/index/data.mdb") &&
+         std::filesystem::exists(dir + "/pack.0") &&
+         std::filesystem::exists(dir + "/poison");
+}
+
+// A cache that cannot be renamed, here under a parent that is not writable,
+// is not emptied in place: a handle that has it open would take the new one
+// for its own. A process that may write anywhere renames it.
+bool not_renamed(const std::string &parent) {
   const std::string dir = parent + "/cache";
   store(*PackCas::open(dir), "old");
-  damage(dir);
+  std::ofstream(dir + "/poison") << "test\n";
   std::filesystem::permissions(parent, std::filesystem::perms::owner_read |
                                            std::filesystem::perms::owner_exec);
-  const bool threw = open_fails(dir);
+  const bool left = left_alone(dir, "Permission denied");
   std::filesystem::permissions(parent, std::filesystem::perms::owner_all);
-  return !threw && !PackCas::open(dir)->has(blake3_hash("old"));
+  assert(!PackCas::open(dir)->has(blake3_hash("old")));
+  return left || geteuid() == 0;
 }
 
 #ifdef __linux__
@@ -235,11 +255,19 @@ const std::string *overlap = nullptr;
 const std::string *moved = nullptr;
 // the cache whose reset is looked at when it calls rename()
 const std::string *moving = nullptr;
+// directories that were flushed while they held no index
+std::set<ino_t> emptied;
+// how many marks were removed, and whether one was from another directory
+int marks_removed = 0;
+bool mark_before_index = false;
 // the directory that flock() last locked; whether that rename found it
 // locked, and found the cache whole under its new name
 ino_t locked_dir = 0;
 bool move_locked = false;
 bool move_whole = false;
+// the cache that is moved away when a leftover of it is next flushed, and
+// another made in its place
+const std::string *moved_late = nullptr;
 // the cache whose name is taken when PackCas next opens its directory
 const std::string *renamed = nullptr;
 // flock() fails on a directory, as where a directory cannot be locked
@@ -406,18 +434,46 @@ bool reset_wait_ends(const std::string &dir) {
   return threw && std::filesystem::exists(dir + "/keep");
 }
 
-// Where the directory cannot be locked, a reset empties the cache in place,
-// with no rename of it, and the open returns a new cache.
-bool reset_unlocked(const std::string &dir) {
+// nor is one whose directory cannot be locked
+bool not_locked(const std::string &dir) {
+  store(*PackCas::open(dir), "old");
+  std::ofstream(dir + "/poison") << "test\n";
+  no_dir_lock = true;
+  const bool left = left_alone(dir, "flock");
+  no_dir_lock = false;
+  assert(!PackCas::open(dir)->has(blake3_hash("old")));
+  return left;
+}
+
+// A cache with both marks is reset, after one that a killed reset left
+// aside. No mark goes before the index is gone from the disk: a power cut
+// that undoes a rename then leaves the index with its marks, or none.
+bool marks_last(const std::string &dir) {
+  store(*PackCas::open(dir), "old");
+  std::ofstream(dir + "/poison") << "test\n";
+  std::ofstream(dir + "/unsynced") << "another boot";
+  std::filesystem::copy(dir, dir + ".reset",
+                        std::filesystem::copy_options::recursive);
+  emptied.clear();
+  marks_removed = 0;
+  mark_before_index = false;
+  auto cas = PackCas::open(dir);
+  assert(marks_removed == 4);
+  assert(!cas->has(blake3_hash("old")));
+  return !mark_before_index;
+}
+
+// While this reset removes a leftover, an older plugin's, which does not take
+// the directory's lock, resets the cache. Its new cache is not moved away.
+void older_reset(const std::string &dir) {
   store(*PackCas::open(dir), "old");
   damage(dir);
-  no_dir_lock = true;
-  moving = &dir;
-  const bool threw = open_fails(dir);
-  no_dir_lock = false;
-  const bool in_place = moving != nullptr;
-  moving = nullptr;
-  return !threw && in_place && !PackCas::open(dir)->has(blake3_hash("old"));
+  std::filesystem::create_directories(dir + ".reset/left");
+  moved_late = &dir;
+  auto cas = PackCas::open(dir);
+  assert(moved_late == nullptr);
+  const bool new_cache_kept = cas->has(blake3_hash("fresh"));
+  assert(new_cache_kept);
 }
 
 // The name is taken from the cache between an open's create_directories and
@@ -530,6 +586,55 @@ extern "C" __attribute__((visibility("default"))) int flock(int fd, int op) {
 }
 } // namespace interposed
 
+// interposes the calls that flush a directory and remove a mark
+extern "C" __attribute__((visibility("default"))) int fsync(int fd) {
+  if (moved_late != nullptr) {
+    const std::string &dir = *moved_late;
+    moved_late = nullptr;
+    std::filesystem::rename(dir, dir + ".older");
+    assert(in_child([&] {
+      store(*PackCas::open(dir), "fresh");
+      return true;
+    }));
+  }
+  const int res = static_cast<int>(syscall(SYS_fsync, fd));
+  struct stat held {};
+  if (res == 0 && syscall(SYS_fstat, fd, &held) == 0 &&
+      S_ISDIR(held.st_mode) &&
+      syscall(SYS_faccessat, fd, "index", F_OK) != 0) {
+    emptied.insert(held.st_ino);
+  }
+  return res;
+}
+static void removing(int dir, const char *path) {
+  const std::string name = std::filesystem::path(path).filename();
+  if (name != "poison" && name != "unsynced") {
+    return;
+  }
+  const std::string parent =
+      (std::filesystem::path(path).parent_path() / ".").string();
+  struct stat held {};
+  if (syscall(SYS_newfstatat, dir, parent.c_str(), &held, 0) == 0) {
+    marks_removed++;
+    mark_before_index = mark_before_index || !emptied.contains(held.st_ino);
+  }
+}
+extern "C" __attribute__((visibility("default"))) int
+unlinkat(int dir, const char *path, int flags) noexcept {
+  removing(dir, path);
+  return static_cast<int>(syscall(SYS_unlinkat, dir, path, flags));
+}
+extern "C" __attribute__((visibility("default"))) int
+remove(const char *path) noexcept {
+  removing(AT_FDCWD, path);
+  const int res =
+      static_cast<int>(syscall(SYS_unlinkat, AT_FDCWD, path, 0));
+  return res != 0 && errno == EISDIR
+             ? static_cast<int>(
+                   syscall(SYS_unlinkat, AT_FDCWD, path, AT_REMOVEDIR))
+             : res;
+}
+
 // interposes PackCas's open(), under the name the headers give it here: the
 // one of the cache directory, which follows create_directories
 static int opened(const char *path, int flags, va_list args) {
@@ -603,7 +708,7 @@ int main(int argc, char **argv) {
   assert(stray_pack_removed(dir + "/stray"));
   replaced_named(dir + "/replaced");
   stale_aside_removed(dir + "/stale");
-  assert(reset_in_place(dir + "/parent"));
+  assert(not_renamed(dir + "/parent"));
 #ifdef __linux__
   assert(overlapped_open(dir + "/open", false));
   assert(overlapped_open(dir + "/compacted", true));
@@ -628,7 +733,10 @@ int main(int argc, char **argv) {
   assert(move_locked);
   assert(moved_under_open(dir + "/under"));
   assert(reset_wait_ends(dir + "/stopped"));
-  assert(reset_unlocked(dir + "/unlocked"));
+  assert(not_locked(dir + "/unlocked"));
+  const bool index_first = marks_last(dir + "/aside");
+  assert(index_first);
+  older_reset(dir + "/older");
   assert(renamed_before_open(dir + "/early"));
   assert(wait_ends_at_rename(dir + "/renamed"));
   assert(denied_dir_fails(dir + "/denied"));

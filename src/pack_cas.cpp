@@ -361,6 +361,21 @@ auto names_dir(const std::string &path, int dir_fd) -> bool {
   return !believed;
 }
 
+// Removes a cache that was renamed to aside, the index first and from the
+// disk: a power cut that undoes the rename must not leave it without its marks.
+void remove_aside(const std::string &aside) {
+  std::error_code err;
+  std::filesystem::remove_all(aside + "/index", err);
+  const int fd = open_file(aside, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  const bool gone = !err && fd >= 0 && fsync(fd) == 0;
+  if (fd >= 0) {
+    close(fd);
+  }
+  if (gone) {
+    std::filesystem::remove_all(aside, err);
+  }
+}
+
 } // namespace
 
 struct PackCas::Impl {
@@ -953,17 +968,29 @@ auto PackCas::open(const std::string &spelled) -> std::unique_ptr<PackCas> {
       // open() uses, after what a reset that was killed left there; the
       // others find that the path names it no more, and open what is there.
       // The lock goes with the attempt's descriptor; a wait for it ends as a
-      // wait for the writer lock ends, and its error is thrown. Where the
-      // directory cannot be locked or renamed, as under a parent that is not
-      // writable, the cache is emptied in place.
+      // wait for the writer lock ends, and its error is thrown. A directory
+      // that cannot be locked or renamed is left as it is: handles that have
+      // it open would take a cache made in it for their own.
       const auto gone = [&] { return !names_dir(dir, impl->dir_fd); };
-      bool locked = false;
+      const std::string aside = dir + ".reset";
       try {
         if (!impl->lock_writer(gone, &Impl::dir_fd) || gone()) {
           continue;
         }
-        locked = true;
-      } catch (const std::system_error &) {
+        remove_aside(aside);
+        // an older plugin's reset renames without this lock
+        if (gone()) {
+          continue;
+        }
+        if (rename(dir.c_str(), aside.c_str()) < 0) {
+          sys_err("rename to " + aside);
+        }
+      } catch (const std::system_error &err) {
+        throw std::runtime_error(
+            "cache " + spelled + ": " + failure.what() +
+            "; it cannot be reset (" + err.what() +
+            "): end the processes that use it, then remove the directory "
+            "or its content");
       }
       reset = true;
       // the cache is lost: say why, on stderr and in the system log
@@ -972,16 +999,12 @@ auto PackCas::open(const std::string &spelled) -> std::unique_ptr<PackCas> {
       std::fputs((line + "\n").c_str(), stderr);
       // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): it is variadic
       syslog(LOG_WARNING, "%s", line.c_str());
-      const std::string aside = dir + ".reset";
-      std::error_code err;
-      std::filesystem::remove_all(aside, err);
-      const bool moved = locked && rename(dir.c_str(), aside.c_str()) == 0;
-      std::filesystem::remove_all(moved ? aside : dir, err);
+      remove_aside(aside);
       continue;
     }
-    // The index and the lock were opened by path after the directory. A
-    // reset in between took the name from the directory: its packs are not
-    // the ones of the index at the path.
+    // The index was opened by path after the directory. A reset in between
+    // took the name from the directory: its packs are not the ones of the
+    // index at the path.
     if (names_dir(dir, impl->dir_fd)) {
       return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
     }
@@ -1075,10 +1098,10 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
   }
   impl->check_flush(mdb_txn_commit(txn), "txn_commit");
 
-  const std::string lock = dir + "/lock";
-  impl->lock_fd = open_file(lock, O_RDWR | O_CREAT | O_CLOEXEC);
+  // the lock of the directory whose packs are cleaned up below
+  impl->lock_fd = open_at(impl->dir_fd, "lock", O_RDWR | O_CREAT | O_CLOEXEC);
   if (impl->lock_fd < 0) {
-    sys_err("open " + lock);
+    sys_err("open " + dir + "/lock");
   }
 
   // A pack is created under the writer lock alone, here as in a batch and a

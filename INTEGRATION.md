@@ -75,6 +75,7 @@ Deploying this branch over the earlier integration changes the following on the 
 - Commits without a boot identity no longer flush the index's meta page (#57's form). Linux hosts have a boot identity and take the marker path.
 - Directories that an earlier reset left as `<dir>.reset.<pid>.<time>` are no longer swept (#63 removes only its own `<dir>.reset`). Remove them by hand once after deploy.
 - The fetcher's cache key is now "tarmac2" (upstream main), so each tarball is downloaded again once.
+- A cache that cannot be renamed (a mount point, a parent that is not writable) is not emptied in place; the earlier integration did not do so either. After damage, or a power cut or a reboot with the boot marker there, every open fails until somebody removes the directory, or what is in it, while no process uses it.
 - A tarball download is written to a file before it is ingested (#68), so the transfer no longer overlaps the ingest.
 
 ## Not merged
