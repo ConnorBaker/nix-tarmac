@@ -1109,6 +1109,8 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
       })) {
     return;
   }
+  // the index was opened by path: it may be a later cache's than the packs
+  impl->check_live();
   // a compaction may have retired `gen` before we took the flock
   const ReadTxn live(impl->env, nullptr);
   impl->cleanup_orphans(impl->read_gen(live.get()));
