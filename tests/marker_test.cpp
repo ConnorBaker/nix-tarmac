@@ -165,7 +165,13 @@ void order(const std::string &dir) {
 // flushes neither pack nor index; after another handle's sync() removed
 // the marker, the next batch() writes it again
 void after_fetch(const std::string &dir) {
+  calls.clear();
+  logging = true;
   (void)fetch(dir);
+  logging = false;
+  // the fetch's own batch is flushed as it is committed: no marker is made
+  const bool fetch_made_marker = calls.contains('r');
+  assert(!fetch_made_marker);
   auto cas = PackCas::open(dir);
   (void)cas->put("evaluated");
   calls.clear();

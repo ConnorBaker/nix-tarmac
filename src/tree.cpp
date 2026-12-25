@@ -447,21 +447,20 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
 
   IngestResult res;
   try {
-    store.batch(
-        [&] -> void {
-          MemNode root;
-          TarItem item;
-          while (queue.pop(item)) {
-            apply_item(store, root, item, res);
-          }
-          producer.join();
-          if (queue.err) {
-            std::rethrow_exception(queue.err);
-          }
-          res.root = flush_tree(store, root);
-          store.registerRoot(res.root);
-        },
-        true);
+    store.batch([&] -> void {
+      MemNode root;
+      TarItem item;
+      while (queue.pop(item)) {
+        apply_item(store, root, item, res);
+      }
+      producer.join();
+      if (queue.err) {
+        std::rethrow_exception(queue.err);
+      }
+      res.root = flush_tree(store, root);
+      store.registerRoot(res.root);
+      store.sync(); // a fetched tree is on disk, behind no marker
+    });
   } catch (...) {
     queue.close(); // unblock the producer so jthread can join
     throw;
@@ -584,13 +583,11 @@ TreeStore::~TreeStore() {
   }
 }
 
-void TreeStore::batch(const std::function<void()> &fill, bool durable) {
-  cas_->batch(
-      [&] -> void {
-        fill();
-        flush_touches();
-      },
-      durable);
+void TreeStore::batch(const std::function<void()> &fill) {
+  cas_->batch([&] -> void {
+    fill();
+    flush_touches();
+  });
 }
 
 void TreeStore::sync() {

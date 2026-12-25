@@ -50,12 +50,11 @@ public:
   [[nodiscard]] auto size(std::string_view hash, uint64_t &out) -> bool;
   [[nodiscard]] auto has(std::string_view hash) -> bool;
   // The first put() opens a batch, which holds the writer lock. batch()
-  // commits what fill wrote, or drops it if fill or the commit throws. The
-  // commit is as sync()'s if durable. If not, it waits for no disk on a
-  // system with a boot identity, and the next open after an unclean shutdown
-  // empties the cache; without one a system crash may undo the batch but
-  // cannot tear it.
-  void batch(const std::function<void()> &fill, bool durable = false);
+  // commits what fill wrote, or drops it if fill or the commit throws. It
+  // waits for no disk on a system with a boot identity, and the next open
+  // after an unclean shutdown empties the cache; without one a system crash
+  // may undo the batch but cannot tear it.
+  void batch(const std::function<void()> &fill);
   // Commits an open batch and flushes it with every earlier commit.
   void sync();
   // marks the cache: the next open() of its directory resets it and says

@@ -62,7 +62,7 @@ public:
   }
   auto hasTree(const std::string &tree_id) -> bool;
   // see PackCas::batch()
-  void batch(const std::function<void()> &fill, bool durable = false);
+  void batch(const std::function<void()> &fill);
   void sync();
   auto cas() -> PackCas & { return *cas_; }
 

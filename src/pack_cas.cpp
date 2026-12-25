@@ -1204,13 +1204,13 @@ auto PackCas::has(std::string_view hash) -> bool {
   return impl_->lookup(hash, entry, nullptr);
 }
 
-void PackCas::batch(const std::function<void()> &fill, bool durable) {
+void PackCas::batch(const std::function<void()> &fill) {
   auto &impl = *impl_;
   try {
     fill();
     impl.check_writable();
     if (impl.batch_txn() != nullptr) {
-      impl.commit_batch(durable);
+      impl.commit_batch(false);
     }
   } catch (...) {
     if (impl.batch_txn() != nullptr) {
