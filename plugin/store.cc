@@ -16,7 +16,6 @@
 #include <nix/store/content-address.hh>
 #include <nix/store/derivations.hh>
 #include <nix/store/globals.hh>
-#include <nix/store/keys.hh>
 #include <nix/store/path-info.hh>
 #include <nix/store/store-api.hh>
 #include <nix/store/store-registration.hh>
@@ -109,7 +108,7 @@ auto ingest(TreeStore &tree, const nix::MemorySourceAccessor::File &file)
                           entries.reserve(dir.entries.size());
                           for (const auto &[name, child] : dir.entries) {
                             auto [type, id] = ingest(tree, child);
-                            entries.push_back({nix_compat::dirEntryString(name),
+                            entries.push_back({nix_compat::fromFilename(name),
                                                type, std::move(id)});
                           }
                           return {'d', tree.putTree(entries)};
@@ -299,7 +298,7 @@ struct TarmacStore : nix::Store {
   std::shared_ptr<Ctx> state;
   std::once_flag tookPathOnce;
   std::once_flag publicKeysOnce;
-  nix::PublicKeys publicKeysCache;
+  nix_compat::PublicKeys publicKeysCache;
 
   explicit TarmacStore(nix::ref<const Config> conf)
       : Store{*conf}, config(conf), state(Ctx::get(conf->dir)) {}
@@ -311,7 +310,7 @@ struct TarmacStore : nix::Store {
     std::call_once(tookPathOnce, warnAtExitIfReplaced, state);
   }
 
-  auto publicKeys() -> const nix::PublicKeys & {
+  auto publicKeys() -> const nix_compat::PublicKeys & {
     std::call_once(publicKeysOnce,
                    [this] { publicKeysCache = nix::getDefaultPublicKeys(); });
     return publicKeysCache;
@@ -532,7 +531,7 @@ struct TarmacStore : nix::Store {
                           nix::HashAlgorithm hashAlgo,
                           const nix::StorePathSet &references,
                           nix::RepairFlag repair) -> nix::StorePath override {
-    if (nix_compat::isDerivationFileName(name)) {
+    if (name.ends_with(nix::drvExtension)) {
       throw nix::Error(
           "refusing to add derivation '%s' with addToStoreFromDump", name);
     }

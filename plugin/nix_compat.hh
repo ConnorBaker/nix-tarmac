@@ -9,7 +9,6 @@
 
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 
 #define TARMAC_NIX_AT_LEAST(major, minor)                                      \
@@ -38,9 +37,22 @@
 #define TARMAC_REGISTER_DRV_OUTPUT registerDrvOutput
 #endif
 
+// Both new in 2.37, but a month apart.
+#if __has_include(<nix/store/named-key.hh>)
+#include <nix/store/named-key.hh>
+#else
+#include <nix/store/keys.hh>
+#endif
+#if __has_include(<nix/util/filename.hh>)
+#define TARMAC_HAVE_FILENAME
+#include <nix/util/filename.hh>
+#endif
+
 namespace nix_compat {
 
 #if TARMAC_HAVE_STORE
+using PublicKeys = decltype(nix::getDefaultPublicKeys());
+
 inline auto parseDrv(const nix::StoreDirConfig &store, std::string &&text,
                      std::string_view name) -> nix::Derivation {
 #if TARMAC_NIX_AT_LEAST(2, 36)
@@ -57,13 +69,6 @@ inline auto unparseDrv(const nix::StoreDirConfig &store,
 #else
   return drv.unparse(store, false);
 #endif
-}
-
-// Whether a file name names a derivation. NixOS/nix renamed
-// nix::isDerivation(std::string_view) to isDerivationFileName (b60d550b) with
-// no version bump, so this is its body, the same before and after.
-inline auto isDerivationFileName(std::string_view name) -> bool {
-  return name.ends_with(nix::drvExtension);
 }
 
 // store paths a .drv refers to (input sources and input derivations)
@@ -84,30 +89,21 @@ inline auto drvReferences(const nix::Derivation &drv) -> nix::StorePathSet {
 }
 #endif
 
-// Nix master names directory entries with nix::Filename, a string that is
-// one file name, instead of std::string since its commit 7569dc87, with no
-// version bump. The key type is detected; Name is a template parameter only
-// so that the branch not taken is dependent and never instantiated.
-
-// The DirEntries key for a tree entry's name. readTree refuses a name that is
-// not one file name, so it is known valid: Nix's asserting constructor.
-template <typename Name = nix::SourceAccessor::DirEntries::key_type>
-auto dirEntryName(std::string name) -> Name {
-  if constexpr (std::is_same_v<Name, std::string>) {
-    return name;
-  } else {
-    return Name::fromStringAsserting(std::move(name));
-  }
+// Directory entries are nix::Filename since 2.37, std::string before.
+#ifdef TARMAC_HAVE_FILENAME
+inline auto toFilename(const std::string &name) -> nix::Filename {
+  return nix::Filename::fromStringThrowing(name);
 }
-
-// The string of a directory entry's name, a nix::Filename or a std::string.
-template <typename Name>
-auto dirEntryString(const Name &name) -> const std::string & {
-  if constexpr (std::is_same_v<Name, std::string>) {
-    return name;
-  } else {
-    return name.str();
-  }
+inline auto fromFilename(const nix::Filename &name) -> const std::string & {
+  return name.str();
 }
+#else
+inline auto toFilename(const std::string &name) -> const std::string & {
+  return name;
+}
+inline auto fromFilename(const std::string &name) -> const std::string & {
+  return name;
+}
+#endif
 
 } // namespace nix_compat
