@@ -195,6 +195,12 @@ void failed_ingest_frees_writer(const std::string &dir, const std::string &tar,
   check(reads_back(store.cas(), kept),
         "a blob committed earlier was lost by " + what);
   check(size_after == size, "the pack kept the bytes written before " + what);
+  // an ingest on another thread fails too, and leaves this thread's batch
+  (void)store.putBlob("written while another thread ingests");
+  bool failed = false;
+  std::thread([&] { failed = ingest_fails(store, tar); }).join();
+  check(failed && !writer_free(dir),
+        "another thread's failed ingest freed this thread's batch");
 }
 
 #ifdef __linux__
