@@ -520,6 +520,18 @@ struct PackCas::Impl {
     return mapping;
   }
 
+  // Under the writer lock: the pack that the index names. It is made where the
+  // index holds no blob; elsewhere new blobs would get the old ones' places.
+  auto live_pack(MDB_txn *txn) -> std::shared_ptr<Mapping> {
+    MDB_stat stats;
+    mdb_check(mdb_stat(txn, blobs, &stats), "mdb_stat");
+    auto mapping = mapping_for(read_gen(txn), stats.ms_entries == 0);
+    if (!mapping) {
+      throw CorruptError("the pack that the index names is missing");
+    }
+    return mapping;
+  }
+
   auto current() -> std::shared_ptr<Mapping> {
     const std::scoped_lock lock(map_mu);
     return cur;
@@ -568,7 +580,7 @@ struct PackCas::Impl {
     try {
       begin_write(env, &wtxn);
       writer_thread = std::this_thread::get_id();
-      auto mapping = mapping_for(read_gen(wtxn), true);
+      auto mapping = live_pack(wtxn);
       end = committed_end = mapping->file_size();
       mapping->size = end;
       batch_bytes = 0;
@@ -805,7 +817,7 @@ struct PackCas::Impl {
       if (!lookup(hash, entry, &gen)) {
         return false;
       }
-      mapping = mapping_for(gen, wtxn != nullptr);
+      mapping = mapping_for(gen, false);
       if (mapping) {
         return true;
       }
@@ -1108,18 +1120,15 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
   // compaction, so that no two handles on one lock file create one name at
   // once. An open that does not get the lock waits for it, or for the pack
   // that its holder creates.
-  if (flock(impl->lock_fd, LOCK_EX | LOCK_NB) == 0) {
-    // a compaction may have retired `gen` before we took the flock
-    const ReadTxn live(impl->env, nullptr);
-    gen = impl->read_gen(live.get());
-    impl->cleanup_orphans(gen);
-  } else if (!impl->lock_writer(
-                 [&] { return impl->mapping_for(gen, false) != nullptr; })) {
+  if (flock(impl->lock_fd, LOCK_EX | LOCK_NB) < 0 && !impl->lock_writer([&] {
+        return impl->mapping_for(gen, false) != nullptr;
+      })) {
     return;
   }
-  if (!impl->mapping_for(gen, true)) {
-    throw std::runtime_error("cannot map pack");
-  }
+  // a compaction may have retired `gen` before we took the flock
+  const ReadTxn live(impl->env, nullptr);
+  impl->cleanup_orphans(impl->read_gen(live.get()));
+  impl->live_pack(live.get());
   impl->unlock_writer();
 }
 
@@ -1271,7 +1280,7 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live,
     }
     WriteTxn txn(impl.env, nullptr);
     const uint64_t gen = impl.read_gen(txn.get());
-    auto mapping = impl.mapping_for(gen, true);
+    auto mapping = impl.live_pack(txn.get());
     mapping->size = mapping->file_size();
 
     new_name = Impl::pack_name(gen + 1);
@@ -1332,7 +1341,10 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live,
     impl.check_flush(mdb_env_sync(impl.env, 1), "env_sync");
 
     unlinkat(impl.dir_fd, Impl::pack_name(gen).c_str(), 0);
-    impl.mapping_for(gen + 1, true);
+    // a reset may have removed it since: it is not made again
+    if (!impl.mapping_for(gen + 1, false)) {
+      throw CorruptError("the pack that the index names is missing");
+    }
     impl.committed_end = impl.end = new_off;
     impl.unlock_writer();
   } catch (...) {

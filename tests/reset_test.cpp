@@ -65,6 +65,11 @@ template <typename Call> bool refused(const char *what, Call call) {
   return false;
 }
 
+#ifdef __linux__
+// this file is removed when a compaction unlinks pack.0
+std::string lose_new_pack;
+#endif
+
 // Another process's open() finds the index damaged and resets the cache,
 // stores "fresh" in the new one and compacts it up to pack.<gen>. Only the
 // first meta page's magic is damaged: LMDB reads it when it opens an index
@@ -196,6 +201,52 @@ void replaced_named(const std::string &dir) {
   assert(refused("compact", [&] { compact(*stale); }));
   assert(refused("check_live", [&] { stale->check_live(); }));
 }
+
+// The pack that the index names is gone. It is not made again, empty, under
+// the entries that name places in it: a batch fails, and an open resets.
+void missing_pack(const std::string &dir) {
+  auto cas = PackCas::open(dir);
+  store(*cas, "old");
+  compact(*cas);
+  auto stale = PackCas::open(dir);
+  store(*cas, "fresh");
+  compact(*cas);
+  assert(std::filesystem::remove(dir + "/pack.2"));
+  // it has not mapped the pack
+  bool batch_refused = false;
+  try {
+    (void)stale->put("in the old blobs' place");
+  } catch (const CorruptError &) {
+    batch_refused = true;
+  }
+  assert(batch_refused);
+  assert(!std::filesystem::exists(dir + "/pack.2"));
+  stale.reset();
+  cas.reset();
+  cas = PackCas::open(dir);
+  const bool reset = !cas->has(blake3_hash("old"));
+  assert(reset);
+}
+
+#ifdef __linux__
+// A reset removes the new pack of a compaction whose index is committed. It is
+// not made again, empty, for this handle's next blobs.
+void missing_new_pack(const std::string &dir) {
+  auto cas = PackCas::open(dir);
+  store(*cas, "old");
+  lose_new_pack = dir + "/pack.1";
+  bool compaction_failed = false;
+  try {
+    compact(*cas);
+  } catch (const CorruptError &) {
+    compaction_failed = true;
+  }
+  assert(lose_new_pack.empty());
+  const bool made_again = std::filesystem::exists(dir + "/pack.1");
+  assert(!made_again);
+  assert(compaction_failed);
+}
+#endif
 
 // damages the index as replace() does, with no other process
 void damage(const std::string &dir) {
@@ -622,6 +673,10 @@ static void removing(int dir, const char *path) {
 extern "C" __attribute__((visibility("default"))) int
 unlinkat(int dir, const char *path, int flags) noexcept {
   removing(dir, path);
+  if (!lose_new_pack.empty() && std::string_view(path) == "pack.0") {
+    assert(syscall(SYS_unlinkat, AT_FDCWD, lose_new_pack.c_str(), 0) == 0);
+    lose_new_pack.clear();
+  }
   return static_cast<int>(syscall(SYS_unlinkat, dir, path, flags));
 }
 extern "C" __attribute__((visibility("default"))) int
@@ -708,8 +763,10 @@ int main(int argc, char **argv) {
   assert(stray_pack_removed(dir + "/stray"));
   replaced_named(dir + "/replaced");
   stale_aside_removed(dir + "/stale");
+  missing_pack(dir + "/missing");
   assert(not_renamed(dir + "/parent"));
 #ifdef __linux__
+  missing_new_pack(dir + "/missing-new");
   assert(overlapped_open(dir + "/open", false));
   assert(overlapped_open(dir + "/compacted", true));
   assert(disagreeing_identities(dir + "/identities"));
