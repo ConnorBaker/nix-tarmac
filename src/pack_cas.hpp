@@ -63,13 +63,14 @@ public:
   void abort() noexcept;
   // whether this thread has a batch open
   [[nodiscard]] auto in_batch() const -> bool;
-  // the open batch is left open by a pack flush that fails, for a
-  // later sync() to commit, where any other batch is dropped
+  // the open batch is left open by a pack flush that fails, for a later
+  // sync() to commit, unless the failure marks the cache
   void keep_batch();
   // marks the cache: the next open() of its directory resets it and says
   // the last call's `why`. Returns 0, or the errno of a call that failed,
   // which it also writes to the system log: the mark's creation, after
-  // which there is no mark, its write or one of its two flushes
+  // which there is no mark, its write or one of its two flushes. Where the
+  // boot marker stands it becomes the mark, and only the reason can fail
   [[nodiscard]] auto poison(std::string_view why) noexcept -> int;
 
   auto pack_size() -> uint64_t;
@@ -104,7 +105,8 @@ private:
 // has open when the scope is left, so a write that failed part way does
 // not keep the writer until this process commits again or exits. Made
 // while it has one: that batch is the caller's, the guard drops nothing
-// when the scope is left, and a failed pack flush leaves that batch open.
+// when the scope is left, and a failed pack flush leaves that batch open
+// unless it marks the cache.
 class BatchGuard {
 public:
   explicit BatchGuard(PackCas &cas) : cas_(cas.in_batch() ? nullptr : &cas) {

@@ -393,10 +393,10 @@ struct PackCas::Impl {
   uint64_t end = 0;           // pack size including current batch
   uint64_t batch_bytes = 0;
   bool dir_synced = false; // by this handle, before its first commit
-  // the batch was open when an ingest began: it is that caller's, and a
-  // failed pack flush leaves it open
+  // the batch was open when an ingest began: it is that caller's, and only a
+  // failure that marks the cache ends it
   bool callers_batch = false;
-  // a flush of the index failed: this handle takes no further write
+  // a flush that commits rely on failed: this handle takes no further write
   std::atomic<bool> flush_failed{false};
 
   std::string compress_buf;
@@ -570,10 +570,20 @@ struct PackCas::Impl {
   // Runs before the pack's data_sync, whose barrier on macOS then covers it.
   // Through dir_fd, the directory the packs are opened in: after a reset
   // dir names another cache's directory
-  void sync_dir() const {
-    if (fsync(dir_fd) < 0) {
-      sys_err("fsync " + dir);
+  void sync_dir() { check_synced(fsync(dir_fd) == 0, "fsync " + dir); }
+
+  // Linux reports lost pages once: over commits that wait for this flush the
+  // next one would succeed and remove their marker.
+  void check_synced(bool synced, const std::string &what) {
+    if (synced) {
+      return;
     }
+    const int err = errno;
+    if (faccessat(dir_fd, kMarker, F_OK, 0) == 0 || errno != ENOENT) {
+      check_flush(err, what.c_str());
+    }
+    errno = err;
+    sys_err(what);
   }
 
   // Durable: pack and index are on disk at return, with every earlier
@@ -583,7 +593,7 @@ struct PackCas::Impl {
   // On a failure the flock is released, and the batch is discarded
   // unless its index commit was already done (a failed flush). Only a
   // failed flush before the commit of an ingest's caller's batch ends
-  // nothing.
+  // nothing, unless the handle takes no further write.
   void commit_batch(bool durable) {
     auto mapping = current();
     const bool marking = !durable && !boot.empty();
@@ -595,12 +605,10 @@ struct PackCas::Impl {
           sync_dir();
           dir_synced = true;
         }
-        if (data_sync(mapping->pack_fd) < 0) {
-          sys_err("fdatasync pack");
-        }
+        check_synced(data_sync(mapping->pack_fd) >= 0, "fdatasync pack");
       }
     } catch (...) {
-      if (!callers_batch) {
+      if (!callers_batch || flush_failed) {
         abort_batch();
       }
       throw;
@@ -611,9 +619,12 @@ struct PackCas::Impl {
               "env_set_flags");
     const int res = mdb_txn_commit(wtxn);
     wtxn = nullptr; // freed by LMDB, committed or not
-    if (res != MDB_SUCCESS) {
-      abort_batch();
+    // the mark of a failed flush is made before another writer can sync
+    try {
       check_flush(res, "txn_commit");
+    } catch (...) {
+      abort_batch();
+      throw;
     }
     committed_end = end;
     mapping->size = end;
@@ -625,8 +636,13 @@ struct PackCas::Impl {
         (unlinkat(dir_fd, kMarker, 0) == 0 ? fsync(dir_fd) < 0
                                            : errno != ENOENT);
     const int err = errno;
+    try {
+      check_flush(synced, "env_sync");
+    } catch (...) {
+      unlock_writer();
+      throw;
+    }
     unlock_writer();
-    check_flush(synced, "env_sync");
     if (unmark_failed) {
       errno = err;
       sys_err("unmark " + dir);
@@ -634,13 +650,14 @@ struct PackCas::Impl {
     check_live();
   }
 
-  // The result of a commit or of mdb_env_sync. A positive one is taken as
-  // a failed flush of the index: the cache is marked, this handle takes no
-  // further write, and the next open resets the cache. A commit flushes
-  // too (lmdb.h, on MDB_NOMETASYNC). LMDB's own codes are negative and
-  // change nothing here. No list of errno values is kept: ENOMEM and EINTR
-  // are answered as EIO is. Where a call of the mark fails too the handle
-  // still refuses, and the error says both failures.
+  // The result of a commit, of mdb_env_sync or, from check_synced, of a
+  // flush of the pack or directory. A positive one is taken as a failed
+  // flush: the cache is marked, this handle takes no further write, and the
+  // next open resets the cache. A commit flushes too (lmdb.h, on
+  // MDB_NOMETASYNC). LMDB's own codes are negative and change nothing here.
+  // No list of errno values is kept: ENOMEM and EINTR are answered as EIO is.
+  // Where a call of the mark fails too the handle still refuses, and the
+  // error says both failures.
   void check_flush(int res, const char *what) {
     if (res > 0) {
       flush_failed = true;
@@ -661,7 +678,7 @@ struct PackCas::Impl {
       if (batch_txn() != nullptr) {
         abort_batch();
       }
-      throw std::runtime_error("a flush of the cache's index failed: this "
+      throw std::runtime_error("a flush of the cache failed: this "
                                "handle takes no more writes");
     }
   }
@@ -814,7 +831,14 @@ struct PackCas::Impl {
       }
       return err;
     };
+    // A disk that failed a flush may refuse a new file too, and the marker is
+    // there already. Under either name it is a reset after a power cut, so
+    // what fails below costs only the reason.
+    const bool renamed = renameat(dir_fd, kMarker, dir_fd, "poison") == 0;
     const int fd = open_at(dir_fd, "poison", O_WRONLY | O_CREAT | O_CLOEXEC);
+    if (fd < 0 && renamed) {
+      return 0;
+    }
     if (fd < 0) {
       // ENOENT: a reset removed this handle's cache, and nothing is left
       // to mark
@@ -829,7 +853,7 @@ struct PackCas::Impl {
     const int file = fsync(fd) < 0 ? errno : wrote;
     close(fd);
     const int name = fsync(dir_fd) < 0 ? errno : 0;
-    return said(file != 0 ? file : name);
+    return renamed ? 0 : said(file != 0 ? file : name);
   }
 };
 
@@ -1225,6 +1249,8 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live,
     }
     mdb_cursor_close(cursor);
     write_all(new_fd, buf);
+    // unsynced commits may have lost pages of the old pack before the copy
+    impl.check_synced(data_sync(mapping->pack_fd) >= 0, "fdatasync pack");
     impl.sync_dir();
     if (data_sync(new_fd) < 0) {
       sys_err("fdatasync new pack");

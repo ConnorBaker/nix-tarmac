@@ -1,4 +1,5 @@
-// A flush of the index that fails: the handle that was told takes no
+// A flush of the index that fails, or one of the pack or its directory over
+// commits that wait for it: the handle that was told takes no
 // further write, and the next open of the cache holds nothing of it. A
 // commit that fails with a code of LMDB's own is not taken for a flush's
 // and changes nothing. Linux only: the failures are made by interposed calls.
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #ifdef __linux__
 #include <dlfcn.h>
@@ -19,6 +21,7 @@
 #include <lmdb.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -32,8 +35,14 @@
 // interposes PackCas's openat() under libc's two names for it: the next
 // one of the name `poison` fails with fail_mark
 static int fail_mark = 0;
+// runs, if set, when the mark is made
+static std::function<void()> at_mark;
 static int opened_at(int dir, const char *name, int flags, va_list args) {
   const mode_t mode = (flags & O_CREAT) != 0 ? va_arg(args, mode_t) : 0;
+  if ((flags & O_CREAT) != 0 && std::string_view(name) == "poison" &&
+      at_mark) {
+    at_mark();
+  }
   if (fail_mark != 0 && std::string_view(name) == "poison") {
     errno = fail_mark;
     fail_mark = 0;
@@ -73,6 +82,45 @@ msync(void *addr, size_t len, int flags) {
   }
   return static_cast<int>(syscall(SYS_msync, addr, len, flags));
 }
+
+// the next flush of the pack, or the next one of a directory, fails with EIO
+static bool fail_pack = false;
+static bool fail_dir = false;
+// the next flush of the pack with this inode number fails too
+static ino_t lost_pack = 0;
+extern "C" __attribute__((visibility("default"))) int fdatasync(int fd) {
+  struct stat info {};
+  const bool lost =
+      lost_pack != 0 && fstat(fd, &info) == 0 && info.st_ino == lost_pack;
+  if (fail_pack || lost) {
+    fail_pack = false;
+    lost_pack = 0;
+    errno = EIO;
+    return -1;
+  }
+  return static_cast<int>(syscall(SYS_fdatasync, fd));
+}
+extern "C" __attribute__((visibility("default"))) int fsync(int fd) {
+  struct stat info {};
+  if (fail_dir && fstat(fd, &info) == 0 && S_ISDIR(info.st_mode)) {
+    fail_dir = false;
+    errno = EIO;
+    return -1;
+  }
+  return static_cast<int>(syscall(SYS_fsync, fd));
+}
+
+// runs once, before the next try for a lock
+static std::function<void()> before_lock;
+// in a namespace, so that the name does not hide fcntl.h's struct flock
+namespace interposed {
+extern "C" __attribute__((visibility("default"))) int flock(int fd, int op) {
+  if (before_lock && (op & LOCK_EX) != 0) {
+    std::exchange(before_lock, nullptr)();
+  }
+  return static_cast<int>(syscall(SYS_flock, fd, op));
+}
+} // namespace interposed
 
 // the next commit ends its transaction and returns a code of LMDB's own
 static bool fail_commit = false;
@@ -124,7 +172,7 @@ auto with_blob(const std::string &dir) -> std::unique_ptr<PackCas> {
   return cas;
 }
 
-// `cas` was told of a failed index flush
+// `cas` was told of a failed flush
 void resets(std::unique_ptr<PackCas> cas, const std::string &dir,
             const std::string &what) {
   check(throws([&] { cas->sync(); }),
@@ -143,7 +191,9 @@ void resets(std::unique_ptr<PackCas> cas, const std::string &dir,
   std::string why;
   std::getline(std::ifstream(dir + "/poison"), why);
   check(why == "txn_commit: Input/output error" ||
-            why == "env_sync: Input/output error",
+            why == "env_sync: Input/output error" ||
+            why == "fdatasync pack: Input/output error" ||
+            why == "fsync " + dir + ": Input/output error",
         "the mark does not say which flush failed: " + why);
   cas = PackCas::open(dir);
   check(!cas->has(blake3_hash(kKept)),
@@ -169,6 +219,89 @@ void write_fails(const std::string &dir, int nth, const std::string &what,
   resets(std::move(cas), dir, what);
 }
 
+// A flush of the pack or its directory fails, `fail` says which, in a new
+// handle's sync(). Over a commit that waits for that flush it is answered as
+// one of the index; with no such commit it costs only the batch.
+void pack_flush_fails(const std::string &dir, bool &fail,
+                      const std::string &what) {
+  (void)with_blob(dir);
+  auto cas = PackCas::open(dir);
+  (void)cas->put("in a batch that failed");
+  fail = true;
+  check(throws([&] { cas->sync(); }) && !fail, "no failed " + what);
+  check(access((dir + "/poison").c_str(), F_OK) != 0,
+        "the cache was marked after a failed " + what +
+            " that no commit waited for");
+  (void)cas->put("waits for a flush");
+  cas->commit();
+  auto late = PackCas::open(dir);
+  (void)late->put("in the batch");
+  fail = true;
+  check(throws([&] { late->sync(); }) && !fail, "no second failed " + what);
+  resets(std::move(late), dir, what + " over unsynced commits");
+}
+
+// The disk that fails the flush refuses a new file for the mark too. The
+// marker that is there becomes the mark, so another handle's sync(), which is
+// told of nothing, does not take it away.
+void mark_without_room(const std::string &dir) {
+  auto cas = with_blob(dir);
+  (void)cas->put("waits for a flush");
+  cas->commit();
+  auto other = PackCas::open(dir);
+  (void)cas->put("in the batch");
+  fail_pack = true;
+  fail_mark = ENOSPC;
+  check(throws([&] { cas->sync(); }) && !fail_pack && fail_mark == 0,
+        "no failed pack flush and mark");
+  other->sync();
+  other.reset();
+  cas.reset();
+  check(!PackCas::open(dir)->has(blake3_hash(kKept)),
+        "the next open kept a cache whose mark had no room");
+}
+
+// Another handle commits without a sync between a compaction's sync() and its
+// lock, and the kernel loses pages of that commit while they are copied. The
+// compaction must hear of it from the pack that it copies from.
+void lost_while_copied(const std::string &dir) {
+  auto cas = with_blob(dir);
+  auto other = PackCas::open(dir);
+  before_lock = [&] {
+    (void)other->put("waits for a flush");
+    other->commit();
+  };
+  std::string error = "none";
+  try {
+    cas->compact([&](std::string_view) {
+      struct stat pack {};
+      check(stat((dir + "/pack.0").c_str(), &pack) == 0, "stat pack.0");
+      lost_pack = pack.st_ino;
+      return true;
+    });
+  } catch (const std::runtime_error &err) {
+    error = err.what();
+  }
+  lost_pack = 0;
+  check(!before_lock, "no commit between the sync() and the lock");
+  check(error.starts_with("fdatasync pack: "),
+        "a compaction copied lost pages unheard: " + error);
+  resets(std::move(cas), dir, "flush of the pack that was copied");
+}
+
+// A batch that its caller keeps open over a failed pack flush is dropped
+// where the handle takes no further write: the writer is free.
+void refused_batch(const std::string &dir) {
+  auto cas = with_blob(dir);
+  (void)cas->put("waits for a flush");
+  cas->commit();
+  (void)cas->put("in its caller's batch");
+  cas->keep_batch();
+  fail_pack = true;
+  check(throws([&] { cas->sync(); }) && !fail_pack, "no failed pack flush");
+  check(writer_free(dir), "a refused handle kept a batch and the writer");
+}
+
 } // namespace
 #endif
 
@@ -182,8 +315,28 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
     cas.sync();
   };
   // a batch's commit flushes once, then its sync() flushes the index
-  write_fails(dir + "/sync", 2, "index flush of a batch", batch);
-  write_fails(dir + "/commit", 1, "commit of a batch", batch);
+  // the writer lock is held until the mark is made: another writer's sync()
+  // in between would remove the marker of the commits that are lost
+  std::string marking;
+  at_mark = [&] {
+    check(!writer_free(marking),
+          "the writer lock was free when the mark was made");
+  };
+  marking = dir + "/sync";
+  write_fails(marking, 2, "index flush of a batch", batch);
+  marking = dir + "/commit";
+  write_fails(marking, 1, "commit of a batch", batch);
+  marking = dir + "/pack";
+  pack_flush_fails(marking, fail_pack, "pack flush");
+  marking = dir + "/dir";
+  pack_flush_fails(marking, fail_dir, "directory flush");
+  marking = dir + "/refused";
+  refused_batch(marking);
+  marking = dir + "/no-room";
+  mark_without_room(marking);
+  marking = dir + "/copied";
+  lost_while_copied(marking);
+  at_mark = nullptr;
   write_fails(dir + "/meta-put", 1, "commit of a meta_put",
               [](PackCas &cas) { cas.meta_put("other", "v"); });
   write_fails(dir + "/meta-del", 1, "commit of a meta_del",
