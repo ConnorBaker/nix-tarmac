@@ -71,7 +71,7 @@
           # strace
           inherit (scope) one-cache;
           # run on Linux only so far
-          inherit (scope) fetch-tree eval-store;
+          inherit (scope) fetch-tree fetch-tree-warm eval-store;
           # a local HTTP server in the build sandbox
           inherit (scope) fetch-error;
           inherit (scope) after-reset c-api-after-reset;

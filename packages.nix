@@ -86,8 +86,10 @@ lib.makeScope newScope (
       plugin = self.default;
     };
 
+    fetch-tree = self.callPackage ./fetch-tree.nix { };
+
     # a tree read through the plugin's accessor is the builtin fetcher's
-    fetch-tree = self.callPackage ./fetch-tree.nix {
+    fetch-tree-warm = self.callPackage ./fetch-tree-warm.nix {
       nix = nixVersions.latest;
       plugin = self.default;
     };
