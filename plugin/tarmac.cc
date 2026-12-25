@@ -197,8 +197,12 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
 
     if (cached) {
       try {
-        if (!ctx.store.hasTree(
-                from_hex(nix::fetchers::getStrAttr(cached->value, "root")))) {
+        const auto root =
+            from_hex(nix::fetchers::getStrAttr(cached->value, "root"));
+        if (ctx.store.hasTree(root)) {
+          // now: the collection after a download would take an expired one
+          ctx.store.touchRoot(root);
+        } else {
           cached.reset();
         }
       } catch (const CorruptError &err) {
@@ -243,7 +247,6 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
                                  nix::fetchers::getStrAttr(info, "narHash"));
 
     std::string root = from_hex(nix::fetchers::getStrAttr(info, "root"));
-    ctx.store.touchRoot(root);
     auto accessor = nix::make_ref<PackAccessor>(
         ctx.store, std::move(root),
         [](std::string_view why) { Ctx::get()->poison(why); });
