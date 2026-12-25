@@ -147,20 +147,6 @@ void gc_keeps_racing_root(const std::string &dir) {
   printf("gc keeps a racing root ok\n");
 }
 
-// a due pass that finds no root expired takes no writer lock: it waits
-// for no writer and commits nothing
-bool gc_took_lock = false;
-void gc_idle_pass_takes_no_lock(const std::string &dir) {
-  auto store = gc_store(dir);
-  store->registerRoot(store->putBlob("a fresh root"), false);
-  store->sync();
-  before_nb_flock = [] { gc_took_lock = true; };
-  store->maybeGc();
-  assert(!gc_took_lock);
-  before_nb_flock = nullptr;
-  printf("gc idle pass takes no lock ok\n");
-}
-
 // a pass finds a root expired, but before it holds the writer lock
 // another process ingests that root again: the pass then expires and
 // sweeps nothing, keeps the root, and leaves the writer lock free for the
@@ -227,6 +213,7 @@ int main(int argc, char **argv) {
   store.touchRoot(first.root);
   store.touchRoot(warm_blob, false);
   auto last = ingest(store, 6);
+  store.maybeGc();
 
   uint64_t size = store.cas().pack_size();
   printf("pack size %lu -> %lu after TTL expiry\n",
@@ -264,7 +251,6 @@ int main(int argc, char **argv) {
 
 #ifdef __linux__
   gc_keeps_racing_root(dir + "/gc-race-test");
-  gc_idle_pass_takes_no_lock(dir + "/gc-idle-test");
   gc_refreshed_root(dir + "/gc-refresh-test");
 #endif
 

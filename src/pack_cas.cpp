@@ -33,6 +33,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1239,22 +1240,21 @@ auto PackCas::poison(std::string_view why) noexcept -> int {
 
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }
 
-void PackCas::compact(const std::function<bool(std::string_view)> &live,
-                      const std::function<bool()> &mark) {
+void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
   auto &impl = *impl_;
   sync();
-  impl.lock_writer();
+  impl.begin_batch();
   int new_fd = -1;
   std::string new_name;
   try {
-    if (mark && !mark()) {
-      impl.unlock_writer();
+    const auto live = mark();
+    if (!live) {
+      impl.abort_batch();
       return;
     }
-    WriteTxn txn(impl.env, nullptr);
-    const uint64_t gen = impl.read_gen(txn.get());
-    auto mapping = impl.live_pack(txn.get());
-    mapping->size = mapping->file_size();
+    MDB_txn *txn = impl.wtxn;
+    const uint64_t gen = impl.read_gen(txn);
+    auto mapping = impl.current();
 
     new_name = Impl::pack_name(gen + 1);
     new_fd =
@@ -1264,7 +1264,7 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live,
     }
 
     MDB_cursor *cursor = nullptr;
-    mdb_check(mdb_cursor_open(txn.get(), impl.blobs, &cursor), "cursor_open");
+    mdb_check(mdb_cursor_open(txn, impl.blobs, &cursor), "cursor_open");
     std::vector<std::pair<std::string, IndexEntry>> keep;
     std::string buf;
     buf.reserve(kCompactChunk);
@@ -1275,12 +1275,13 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live,
     while ((res = mdb_cursor_get(cursor, &key, &val, MDB_NEXT)) ==
            MDB_SUCCESS) {
       const IndexEntry entry = decode_entry(val);
-      const std::string_view hash = to_view(key);
-      if (!live(hash)) {
+      std::string hash(to_view(key));
+      if (!live->contains(hash)) {
         continue;
       }
       buf += mapping->view(entry.off, entry.len);
-      keep.emplace_back(hash, IndexEntry{new_off, entry.len, entry.raw_len});
+      keep.emplace_back(std::move(hash),
+                        IndexEntry{new_off, entry.len, entry.raw_len});
       new_off += entry.len;
       if (buf.size() >= kCompactChunk) {
         write_all(new_fd, buf);
@@ -1299,15 +1300,18 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live,
       sys_err("fdatasync new pack");
     }
 
-    mdb_check(mdb_drop(txn.get(), impl.blobs, 0), "mdb_drop");
+    mdb_check(mdb_drop(txn, impl.blobs, 0), "mdb_drop");
     for (auto &[hash, entry] : keep) {
       MDB_val new_key = to_val(hash);
       MDB_val new_val{sizeof(entry), &entry};
-      mdb_check(mdb_put(txn.get(), impl.blobs, &new_key, &new_val, 0),
-                "mdb_put");
+      mdb_check(mdb_put(txn, impl.blobs, &new_key, &new_val, 0), "mdb_put");
     }
-    impl.write_gen(txn.get(), gen + 1);
-    impl.check_flush(txn.commit(), "txn_commit");
+    impl.write_gen(txn, gen + 1);
+    // flushed, whatever a batch's commit set before
+    mdb_check(mdb_env_set_flags(impl.env, MDB_NOSYNC, 0), "env_set_flags");
+    // LMDB frees the txn even when the commit fails
+    impl.check_flush(mdb_txn_commit(std::exchange(impl.wtxn, nullptr)),
+                     "txn_commit");
     // the index names the new pack now: a failed flush must not remove it
     close(new_fd);
     new_fd = -1;
@@ -1325,6 +1329,8 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live,
       close(new_fd);
       unlinkat(impl.dir_fd, new_name.c_str(), 0);
     }
+    // not abort_batch(): the sweep appends to no pack, so there is none to cut
+    mdb_txn_abort(std::exchange(impl.wtxn, nullptr));
     impl.unlock_writer();
     impl.check_live();
     throw;
@@ -1336,7 +1342,7 @@ void PackCas::meta_put(std::string_view key, std::string_view val) {
 }
 
 void PackCas::meta_put(
-    const std::vector<std::pair<std::string, std::string>> &records) {
+    const std::unordered_map<std::string, std::string> &records) {
   if (records.empty()) {
     return;
   }
@@ -1369,22 +1375,13 @@ auto PackCas::meta_get(std::string_view key, std::string &out) -> bool {
 }
 
 void PackCas::meta_del(std::string_view key) {
-  meta_del(std::vector<std::string>{std::string(key)});
-}
-
-void PackCas::meta_del(const std::vector<std::string> &keys) {
-  if (keys.empty()) {
-    return;
-  }
   auto &impl = *impl_;
   impl.check_writable();
   WriteTxn txn(impl.env, impl.batch_txn());
-  for (const auto &key : keys) {
-    MDB_val mkey = to_val(key);
-    const int res = mdb_del(txn.get(), impl.meta, &mkey, nullptr);
-    if (res != MDB_NOTFOUND) {
-      mdb_check(res, "mdb_del meta");
-    }
+  MDB_val mkey = to_val(key);
+  const int res = mdb_del(txn.get(), impl.meta, &mkey, nullptr);
+  if (res != MDB_NOTFOUND) {
+    mdb_check(res, "mdb_del meta");
   }
   impl.check_flush(txn.commit(), "txn_commit");
   if (impl.batch_txn() == nullptr) {

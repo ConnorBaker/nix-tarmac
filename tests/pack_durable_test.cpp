@@ -68,7 +68,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
   cas->sync();
   (void)cas->put("second blob");
   // commits the open batch, then the new pack's index
-  cas->compact([](std::string_view) { return true; });
+  cas->compact([] { return keep(blake3_hash, {"first blob", "second blob"}); });
   cache_dir.clear();
   if (!undurable.empty()) {
     printf("index commit before the pack's fdatasync: %s\n",

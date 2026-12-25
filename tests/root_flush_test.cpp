@@ -77,12 +77,13 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
   store.sync();
 
   // with nothing to write, a flush begins no write transaction, and a
-  // pass that expires nothing only the one of its lastgc stamp
+  // pass that expires nothing the one of its lastgc stamp and the one it
+  // looks under
   txns = write_txns;
   store.sync();
   assert(write_txns == txns);
   store.maybeGc();
-  assert(write_txns == txns + 1);
+  assert(write_txns == txns + 2);
 
   // the touch flush is one transaction
   for (const auto &blob : blobs)

@@ -12,7 +12,20 @@
 #ifdef __linux__
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
+
+#include <functional>
+#include <utility>
+
+// runs once, before the next fsync
+static std::function<void()> at_dir_sync;
+extern "C" __attribute__((visibility("default"))) int fsync(int fd) {
+  if (at_dir_sync) {
+    std::exchange(at_dir_sync, nullptr)();
+  }
+  return static_cast<int>(syscall(SYS_fsync, fd));
+}
 
 namespace {
 
@@ -72,10 +85,11 @@ int main(int argc, char **argv) {
   assert(exec_probe(dir) == 0); // the index, the pack, the lock file
   (void)cas->put("blob");
   assert(exec_probe(dir) == 0); // a batch is open
+  // compact() syncs its directory when the new pack is open
   bool probed = false;
-  cas->compact([&](std::string_view) {
-    probed = exec_probe(dir) == 0; // the new pack is open
-    return true;
+  cas->compact([&] {
+    at_dir_sync = [&] { probed = exec_probe(dir) == 0; };
+    return keep(blake3_hash, {"blob"});
   });
   assert(probed);
   assert(exec_probe(dir) == 0); // the compacted pack is mapped

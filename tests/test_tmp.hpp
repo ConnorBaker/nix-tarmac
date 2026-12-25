@@ -5,7 +5,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <string>
+#include <unordered_set>
+
+// a keep-set for PackCas::compact(): these blobs, those not stored too
+template <typename Hash>
+auto keep(Hash hash, std::initializer_list<std::string> blobs)
+    -> std::unordered_set<std::string> {
+  std::unordered_set<std::string> hashes;
+  for (const auto &blob : blobs) {
+    hashes.insert(hash(blob));
+  }
+  return hashes;
+}
 
 // mkdtemp under $TMPDIR: unpredictable, owned 0700, safe in shared /tmp
 inline auto make_test_dir(const std::string &name) -> std::string {

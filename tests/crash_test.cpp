@@ -42,7 +42,7 @@ extern "C" __attribute__((visibility("default"))) int flock(int fd, int op) {
     compact_first = nullptr;
     const pid_t pid = fork();
     if (pid == 0) {
-      PackCas::open(dir)->compact([](std::string_view) { return true; });
+      PackCas::open(dir)->compact([] { return keep(blake3_hash, {std::string(50, 'k')}); });
       _exit(0);
     }
     int st;

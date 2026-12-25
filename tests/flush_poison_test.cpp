@@ -88,6 +88,15 @@ static bool fail_pack = false;
 static bool fail_dir = false;
 // the next flush of the pack with this inode number fails too
 static ino_t lost_pack = 0;
+// becomes lost_pack at the next write, a compaction's to its new pack
+static ino_t lose_at_copy = 0;
+extern "C" __attribute__((visibility("default"))) ssize_t
+write(int fd, const void *data, size_t len) {
+  if (lose_at_copy != 0) {
+    lost_pack = std::exchange(lose_at_copy, 0);
+  }
+  return static_cast<ssize_t>(syscall(SYS_write, fd, data, len));
+}
 extern "C" __attribute__((visibility("default"))) int fdatasync(int fd) {
   struct stat info {};
   const bool lost =
@@ -183,7 +192,7 @@ void resets(std::unique_ptr<PackCas> cas, const std::string &dir,
         "meta_put() was taken after a failed " + what);
   check(throws([&] { cas->meta_del("later"); }),
         "meta_del() was taken after a failed " + what);
-  check(throws([&] { cas->compact([](std::string_view) { return true; }); }),
+  check(throws([&] { cas->compact([] { return keep(blake3_hash, {kKept, "in the batch"}); }); }),
         "compact() was taken after a failed " + what);
   cas.reset();
   check(access((dir + "/poison").c_str(), F_OK) == 0,
@@ -273,11 +282,11 @@ void lost_while_copied(const std::string &dir) {
   };
   std::string error = "none";
   try {
-    cas->compact([&](std::string_view) {
+    cas->compact([&] {
       struct stat pack {};
       check(stat((dir + "/pack.0").c_str(), &pack) == 0, "stat pack.0");
-      lost_pack = pack.st_ino;
-      return true;
+      lose_at_copy = pack.st_ino;
+      return keep(blake3_hash, {kKept, "waits for a flush"});
     });
   } catch (const std::runtime_error &err) {
     error = err.what();
@@ -329,7 +338,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
               [](PackCas &cas) { cas.meta_del("key"); });
   // the sync() that a compaction begins with flushes once
   write_fails(dir + "/compact", 2, "commit of a compaction", [](PackCas &cas) {
-    cas.compact([](std::string_view) { return true; });
+    cas.compact([] { return keep(blake3_hash, {kKept, "in the batch"}); });
   });
   {
     // the commit that makes a new cache's index

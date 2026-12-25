@@ -42,7 +42,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
   fail_msync = msyncs + 3;
   bool flush_failed = false;
   try {
-    cas->compact([](std::string_view) { return true; });
+    cas->compact([] { return keep(blake3_hash, {"first blob"}); });
   } catch (const std::runtime_error &err) {
     flush_failed = std::string(err.what()).starts_with("env_sync");
   }

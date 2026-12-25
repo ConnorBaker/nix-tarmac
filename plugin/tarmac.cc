@@ -289,12 +289,15 @@ private:
           });
           source->drainInto(sink);
         });
-    // like the builtin: a single top-level directory is stripped
-    if (auto top = ctx.store.readTree(ingest.root);
-        top.size() == 1 && top[0].type == 'd') {
-      ingest.root = top[0].id;
+    {
       const std::scoped_lock lock(ctx.mutex);
-      ctx.store.registerRoot(ingest.root);
+      // like the builtin: a single top-level directory is stripped
+      if (auto top = ctx.store.readTree(ingest.root);
+          top.size() == 1 && top[0].type == 'd') {
+        ingest.root = top[0].id;
+        ctx.store.registerRoot(ingest.root);
+      }
+      ctx.collectGarbage();
     }
 
     auto result = transfer->lock();

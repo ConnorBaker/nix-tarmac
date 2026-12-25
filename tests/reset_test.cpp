@@ -49,7 +49,10 @@ void store(PackCas &cas, const std::string &data) {
 }
 
 void compact(PackCas &cas) {
-  cas.compact([](std::string_view) { return true; });
+  // every blob that a test compacts
+  cas.compact([] {
+    return keep(blake3_hash, {"old", "fresh", "stale", "b1"});
+  });
 }
 
 // whether call fails with ReplacedError; says what it did instead
@@ -137,19 +140,19 @@ void unmapped_generation(const std::string &dir) {
 
 // The old handle compacts under the old lock, and the new cache's live
 // pack, pack.<gen>, has a name the compaction uses. The reset comes before
-// the compaction or inside it, run from its liveness callback. Whether the
+// the compaction or inside it, run where it decides what to keep. Whether the
 // new cache still has its blob afterwards.
 bool compaction(const std::string &dir, bool inside, bool fails, int gen) {
   auto stale = PackCas::open(dir);
   store(*stale, "stale");
   bool replaced = !inside && replace(dir, gen);
   try {
-    stale->compact([&](std::string_view) {
+    stale->compact([&] {
       replaced = replaced || replace(dir, gen);
       if (fails) {
-        throw std::runtime_error("liveness failed");
+        throw std::runtime_error("the keep-set failed");
       }
-      return true;
+      return keep(blake3_hash, {"stale"});
     });
   } catch (const std::runtime_error &) {
   }

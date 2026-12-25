@@ -13,6 +13,7 @@ runCommandCC "nix-tarmac-c-api-after-reset"
       pkg-config
     ];
     buildInputs = with nix.libs; [
+      nix-fetchers-c
       nix-main-c
       nix-store-c
       nix-util-c
@@ -20,8 +21,10 @@ runCommandCC "nix-tarmac-c-api-after-reset"
   }
   ''
     export HOME=$TMPDIR
-    $CC -Wall -Werror -o query_hash_part ${./query_hash_part.c} \
-      $(pkg-config --cflags --libs nix-main-c nix-store-c nix-util-c)
+    # the plugin takes Nix's symbols from the process: the client brings the
+    # fetchers' library, which it does not call itself
+    $CC -Wall -Werror -o query_hash_part ${./query_hash_part.c} -Wl,--no-as-needed \
+      $(pkg-config --cflags --libs nix-main-c nix-store-c nix-util-c nix-fetchers-c)
     bash ${./c_api_after_reset.sh} ${plugin}/lib/nix/plugins "$PWD/query_hash_part" "$TMPDIR/work"
     touch $out
   ''

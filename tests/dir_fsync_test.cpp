@@ -73,12 +73,12 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
   (void) cas->put("second blob");
   cas->sync(); // a later commit pays no directory fsync
   assert(dir_fsyncs == 1);
-  cas->compact([](std::string_view) { return true; }); // names pack.1
+  cas->compact([] { return keep(blake3_hash, {"first blob", "second blob"}); }); // names pack.1
   assert(!unnamed);
   fail_fsync = true; // a directory fsync that fails must fail the caller
   bool failed = false;
   try {
-    cas->compact([](std::string_view) { return true; });
+    cas->compact([] { return keep(blake3_hash, {"first blob", "second blob"}); });
   } catch (const std::system_error &) {
     failed = true;
   }
