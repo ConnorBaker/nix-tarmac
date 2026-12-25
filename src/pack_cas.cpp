@@ -922,13 +922,13 @@ PackCas::~PackCas() {
   }
 }
 
-auto PackCas::open(const std::string &spelled) -> std::unique_ptr<PackCas> {
-  // the resolved directory: a reset renames it, so a symlink to the cache
-  // still names the cache after one. A reset that takes the name between
-  // the two calls asks for both again, as in open_once.
-  std::string dir;
+// A reset renames the resolved directory, so a symlink to the cache still
+// names the cache after one. A reset that takes the name between the two
+// calls asks for both again, as in open_once.
+auto PackCas::resolve(const std::string &spelled) -> std::string {
   try {
     std::error_code err;
+    std::string dir;
     do {
       std::filesystem::create_directories(spelled);
       dir = std::filesystem::canonical(spelled, err).string();
@@ -936,9 +936,14 @@ auto PackCas::open(const std::string &spelled) -> std::unique_ptr<PackCas> {
     if (err) {
       throw std::filesystem::filesystem_error("canonical", spelled, err);
     }
+    return dir;
   } catch (const std::exception &failure) {
     throw std::runtime_error("cache " + spelled + ": " + failure.what());
   }
+}
+
+auto PackCas::open(const std::string &spelled) -> std::unique_ptr<PackCas> {
+  const std::string dir = resolve(spelled);
   for (bool reset = false;;) {
     auto impl = std::make_unique<Impl>();
     try {

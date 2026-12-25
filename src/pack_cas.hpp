@@ -32,6 +32,8 @@ struct ReplacedError : std::runtime_error {
 class PackCas {
 public:
   static auto open(const std::string &dir) -> std::unique_ptr<PackCas>;
+  // the directory that open(dir) opens, made if it is not there
+  static auto resolve(const std::string &dir) -> std::string;
   // throws ReplacedError unless dir still names the directory this PackCas
   // opened
   void check_live() const;
