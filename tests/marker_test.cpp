@@ -42,6 +42,10 @@ bool hide_boot = false;
 // s fdatasync, m msync with MS_SYNC, u unlinkat
 bool logging = false;
 std::string calls;
+// the next fsync of a directory: fails with EIO, or is where the process
+// is killed
+bool fail_dir = false;
+bool kill_dir = false;
 
 auto has_boot() -> bool { return !hide_boot && access(kBootId, R_OK) == 0; }
 
@@ -122,8 +126,9 @@ void marked(const std::string &dir) {
   assert(!std::filesystem::exists(marker));
 }
 
-// The marker's file is synced, renamed in and its directory synced before
-// the commit, which flushes neither pack nor index; then a commit outside
+// The marker's file is synced, renamed to a name that no batch trusts, and
+// its directory synced, before it gets its own name and the commit is made,
+// which flushes neither pack nor index; then a commit outside
 // a batch flushes the index again. sync() flushes pack, then index, then
 // removes the marker.
 void order(const std::string &dir) {
@@ -133,7 +138,7 @@ void order(const std::string &dir) {
   logging = true;
   cas->commit();
   logging = false;
-  assert(calls == "frd");
+  assert(calls == "frdr");
   (void)cas->put("second");
   calls.clear();
   logging = true;
@@ -153,7 +158,7 @@ void order(const std::string &dir) {
   calls.erase(0, 1);
   const size_t unmark = calls.find('u');
   assert(calls.starts_with("sm") && unmark != std::string::npos &&
-         calls.find_first_not_of('m', 1) == unmark && calls.substr(unmark) == "ud");
+         calls.find_first_not_of('m', 1) == unmark && calls.substr(unmark) == "uud");
 }
 
 // in a cache a fetch stored in, commit() too puts the marker first and
@@ -167,7 +172,7 @@ void after_fetch(const std::string &dir) {
   logging = true;
   cas->commit();
   logging = false;
-  assert(calls == "frd");
+  assert(calls == "frdr");
   {
     auto other = PackCas::open(dir);
     (void)other->put("synced elsewhere");
@@ -187,6 +192,89 @@ void other_boot(const std::string &dir) {
   std::ofstream(dir + "/unsynced") << "another boot";
   assert(!PackCas::open(dir)->has(tree));
   assert(!PackCas::open(dir)->has(blake3_hash("lost")));
+}
+
+// The fsync that puts the marker's name on disk fails, or the process is
+// killed in it: the marker is not there for the next batch or process to
+// trust, which makes it again.
+void unproven(const std::string &dir) {
+  const std::string marker = dir + "/unsynced";
+  auto cas = PackCas::open(dir);
+  (void)cas->put("dropped");
+  fail_dir = true;
+  bool threw = false;
+  try {
+    cas->commit();
+  } catch (const std::exception &) {
+    threw = true;
+  }
+  assert(threw && !fail_dir);
+  const bool trusted_after_failed_fsync = std::filesystem::exists(marker);
+  assert(!trusted_after_failed_fsync);
+  cas.reset();
+  kill_dir = true;
+  commit_unclosed(dir, {"killed"});
+  kill_dir = false;
+  const bool trusted_after_kill = std::filesystem::exists(marker);
+  assert(!trusted_after_kill);
+  cas = PackCas::open(dir);
+  (void)cas->put("again");
+  calls.clear();
+  logging = true;
+  cas->commit();
+  logging = false;
+  assert(calls == "frdr" && line_of(marker) == line_of(kBootId));
+}
+
+// A power cut may leave the marker under the name it had when it was put on
+// disk: of another boot, that name empties the cache too, of this one not.
+void renamed_marker(const std::string &dir) {
+  const std::string proven = dir + "/unsynced.new";
+  commit_unclosed(dir, {"lost"});
+  std::filesystem::rename(dir + "/unsynced", proven);
+  assert(PackCas::open(dir)->has(blake3_hash("lost")));
+  // the close flushed all: what a killed maker left costs no cache later
+  const bool leftover_kept = std::filesystem::exists(proven);
+  assert(!leftover_kept);
+  std::ofstream(proven) << "another boot";
+  const bool kept_under_new_name = PackCas::open(dir)->has(blake3_hash("lost"));
+  assert(!kept_under_new_name);
+  assert(!std::filesystem::exists(proven));
+}
+
+// A mark of which it cannot be told whether it is there, here a link to
+// itself, is not taken for none: the open throws, and the cache stays.
+void unreadable(const std::string &dir) {
+  commit_unclosed(dir, {"kept"});
+  (void)PackCas::open(dir);
+  for (const char *name : {"unsynced", "unsynced.new", "poison"}) {
+    std::filesystem::create_symlink(name, dir + "/" + name);
+    bool passed_for_none = true;
+    try {
+      (void)PackCas::open(dir);
+    } catch (const std::exception &) {
+      passed_for_none = false;
+    }
+    assert(!passed_for_none);
+    std::filesystem::remove(dir + "/" + name);
+    assert(PackCas::open(dir)->has(blake3_hash("kept")));
+  }
+}
+
+// A poison that is there and cannot be read is a mark without a reason. A
+// process that may read anything shows nothing here.
+void unreadable_poison(const std::string &dir) {
+  commit_unclosed(dir, {"lost"});
+  (void)PackCas::open(dir);
+  std::ofstream(dir + "/poison") << "test\n";
+  std::filesystem::permissions(dir + "/poison", std::filesystem::perms::none);
+  bool reset = false;
+  try {
+    reset = !PackCas::open(dir)->has(blake3_hash("lost"));
+  } catch (const std::exception &) {
+  }
+  const bool poison_is_a_mark = reset;
+  assert(poison_is_a_mark);
 }
 
 // An opener without a boot identity that finds a marker throws, and
@@ -295,11 +383,19 @@ extern "C" int open_large(const char *path, int flags, ...) {
 }
 
 extern "C" __attribute__((visibility("default"))) int fsync(int fd) {
+  struct stat held {};
+  const bool is_dir =
+      syscall(SYS_fstat, fd, &held) == 0 && S_ISDIR(held.st_mode);
   if (logging) {
-    struct stat held {};
-    calls += syscall(SYS_fstat, fd, &held) == 0 && S_ISDIR(held.st_mode)
-                 ? 'd'
-                 : 'f';
+    calls += is_dir ? 'd' : 'f';
+  }
+  if (is_dir && kill_dir) {
+    raise(SIGKILL);
+  }
+  if (is_dir && fail_dir) {
+    fail_dir = false;
+    errno = EIO;
+    return -1;
   }
   return static_cast<int>(syscall(SYS_fsync, fd));
 }
@@ -345,9 +441,13 @@ int main(int argc, char **argv) {
   // procfs names the boot, as in the build sandbox
   assert(has_boot());
   marked(dir + "/marked");
+  unproven(dir + "/unproven");
   order(dir + "/order");
   after_fetch(dir + "/after-fetch");
   other_boot(dir + "/other");
+  renamed_marker(dir + "/renamed");
+  unreadable(dir + "/unreadable");
+  unreadable_poison(dir + "/poison");
   unknown_boot(dir + "/unknown-boot");
   killed_writer(dir + "/killed-writer");
 #endif

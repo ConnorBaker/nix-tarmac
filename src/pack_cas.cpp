@@ -26,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -74,6 +75,8 @@ constexpr std::string_view kPackPrefix = "pack.";
 constexpr std::string_view kFormat = "2";
 // names the boot of the commits made without a sync
 constexpr const char *kMarker = "unsynced";
+// the marker until its name is on disk: no commit relies on it yet
+constexpr const char *kNewMarker = "unsynced.new";
 
 [[noreturn]] void sys_err(const std::string &what) {
   throw std::system_error(errno, std::generic_category(), what);
@@ -631,10 +634,7 @@ struct PackCas::Impl {
     // else the meta page waits for the index's next flush: until then a
     // crash may undo this commit, as it may a commit outside a batch
     const int synced = durable ? mdb_env_sync(env, 1) : 0;
-    const bool unmark_failed =
-        durable && synced == 0 &&
-        (unlinkat(dir_fd, kMarker, 0) == 0 ? fsync(dir_fd) < 0
-                                           : errno != ENOENT);
+    const bool unmark_failed = durable && synced == 0 && !unmark();
     const int err = errno;
     try {
       check_flush(synced, "env_sync");
@@ -683,11 +683,32 @@ struct PackCas::Impl {
     }
   }
 
-  // the marker that names this boot, written whole by a rename and on disk
-  // with its name before the commit
+  // The first line of a mark, nullopt only where there is none: one that
+  // cannot be read must not pass for none.
+  [[nodiscard]] auto read_mark(const char *name) const
+      -> std::optional<std::string> {
+    const int fd = open_at(dir_fd, name, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT) {
+      return std::nullopt;
+    }
+    std::string text(kPoisonReasonMax, '\0');
+    const ssize_t got = fd < 0 ? -1 : read(fd, text.data(), text.size());
+    const int err = errno;
+    if (fd >= 0) {
+      close(fd);
+    }
+    if (got < 0) {
+      errno = err;
+      sys_err("read " + dir + "/" + name);
+    }
+    text.resize(static_cast<size_t>(got));
+    return text.substr(0, text.find('\n'));
+  }
+
+  // The marker is on disk before it gets the name that a batch trusts. The
+  // last rename needs no flush, as open() judges both names.
   void mark_unsynced() const {
-    if (const int fd = open_at(dir_fd, kMarker, O_RDONLY | O_CLOEXEC);
-        fd >= 0 && read_line(fd) == boot) {
+    if (read_mark(kMarker) == boot) {
       return;
     }
     const std::string tmp = std::string(kMarker) + ".tmp";
@@ -700,16 +721,31 @@ struct PackCas::Impl {
                              static_cast<ssize_t>(boot.size()) &&
                          fsync(fd) == 0;
     close(fd);
-    if (!written || renameat(dir_fd, tmp.c_str(), dir_fd, kMarker) < 0 ||
-        fsync(dir_fd) < 0) {
+    if (!written || renameat(dir_fd, tmp.c_str(), dir_fd, kNewMarker) < 0 ||
+        fsync(dir_fd) < 0 ||
+        renameat(dir_fd, kNewMarker, dir_fd, kMarker) < 0) {
       sys_err("mark " + dir);
     }
   }
 
-  // the directory's marker names this boot; one of another boot is open()'s
+  // a marker of this boot is there, under either name; one of another boot is
+  // open()'s
   [[nodiscard]] auto marked() const -> bool {
-    const int fd = open_at(dir_fd, kMarker, O_RDONLY | O_CLOEXEC);
-    return fd >= 0 && read_line(fd) == boot;
+    return !boot.empty() &&
+           (read_mark(kMarker) == boot || read_mark(kNewMarker) == boot);
+  }
+
+  // false, with errno, if a marker may be left on disk
+  [[nodiscard]] auto unmark() const -> bool {
+    bool gone = false;
+    for (const char *name : {kNewMarker, kMarker}) {
+      if (unlinkat(dir_fd, name, 0) == 0) {
+        gone = true;
+      } else if (errno != ENOENT) {
+        return false;
+      }
+    }
+    return !gone || fsync(dir_fd) == 0;
   }
 
   void abort_batch() {
@@ -963,29 +999,31 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
   if (impl->dir_fd < 0) {
     sys_err("open " + dir);
   }
+  // its name alone is the mark: what cannot be read is only the reason
   if (faccessat(impl->dir_fd, "poison", F_OK, 0) == 0) {
     std::string why;
-    if (const int fd = open_at(impl->dir_fd, "poison", O_RDONLY | O_CLOEXEC);
-        fd >= 0) {
-      why.resize(kPoisonReasonMax);
-      const ssize_t got = read(fd, why.data(), why.size());
-      why.resize(got > 0 ? static_cast<size_t>(got) : 0);
-      close(fd);
+    try {
+      why = impl->read_mark("poison").value_or("");
+    } catch (const std::system_error &) { // NOLINT(bugprone-empty-catch)
     }
-    why = why.substr(0, why.find('\n'));
     throw CorruptError("the cache is marked for a reset" +
                        (why.empty() ? "" : ": " + why));
+  }
+  if (errno != ENOENT) {
+    sys_err("look for " + dir + "/poison");
   }
   // Commits without a sync of another boot may be lost or torn, so the
   // index is not read. Without a boot identity which boot it was is not
   // known: the cache is left as it is.
-  if (const int fd = open_at(impl->dir_fd, kMarker, O_RDONLY | O_CLOEXEC);
-      fd >= 0) {
+  for (const char *name : {kNewMarker, kMarker}) {
+    const auto marker = impl->read_mark(name);
+    if (!marker) {
+      continue;
+    }
     if (impl->boot.empty()) {
-      close(fd);
       throw std::runtime_error("commits without a sync of an unknown boot");
     }
-    if (read_line(fd) != impl->boot) {
+    if (*marker != impl->boot) {
       throw CorruptError("commits without a sync of another boot");
     }
   }
