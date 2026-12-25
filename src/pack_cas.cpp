@@ -57,7 +57,6 @@ auto data_sync(int fd) -> int {
 
 constexpr size_t kMapSize = 1UL << 40;
 constexpr size_t kIndexMapSize = 32UL << 30;
-constexpr uint64_t kAutoSyncBytes = 256UL << 20;
 constexpr size_t kCompactChunk = 4UL << 20;
 constexpr size_t kHashLen = 32;
 constexpr unsigned kNumDbs = 2;
@@ -408,16 +407,11 @@ struct PackCas::Impl {
   }
   uint64_t committed_end = 0; // pack size covered by committed index
   uint64_t end = 0;           // pack size including current batch
-  uint64_t batch_bytes = 0;
-  bool dir_synced = false; // by this handle, before its first commit
-  // the batch was open when an ingest began: it is that caller's, and only a
-  // failure that marks the cache ends it
-  bool callers_batch = false;
+  bool dir_synced = false;    // by this handle, before its first commit
   // a flush that commits rely on failed: this handle takes no further write
   std::atomic<bool> flush_failed{false};
 
   std::string compress_buf;
-  std::function<void(std::string_view)> size_commit_hook;
 
   Impl() = default;
   Impl(const Impl &) = delete;
@@ -582,8 +576,6 @@ struct PackCas::Impl {
       auto mapping = live_pack(wtxn);
       end = committed_end = mapping->file_size();
       mapping->size = end;
-      batch_bytes = 0;
-      callers_batch = false;
     } catch (...) {
       if (wtxn != nullptr) {
         mdb_txn_abort(wtxn);
@@ -620,9 +612,7 @@ struct PackCas::Impl {
   // waits for no disk, after a marker that names the boot. Not durable
   // without one: the pack is on disk, the index's meta page is not.
   // On a failure the flock is released, and the batch is discarded
-  // unless its index commit was already done (a failed flush). Only a
-  // failed flush before the commit of an ingest's caller's batch ends
-  // nothing, unless the handle takes no further write.
+  // unless its index commit was already done (a failed flush).
   void commit_batch(bool durable) {
     auto mapping = current();
     const bool marking = !durable && !boot.empty();
@@ -637,9 +627,7 @@ struct PackCas::Impl {
         check_synced(data_sync(mapping->pack_fd) >= 0, "fdatasync pack");
       }
     } catch (...) {
-      if (!callers_batch || flush_failed) {
-        abort_batch();
-      }
+      abort_batch();
       throw;
     }
     // lmdb.h: "This flag may be changed at any time"; it is, under the
@@ -928,7 +916,9 @@ PackCas::~PackCas() {
     impl_->abort_batch();
   }
   try {
-    sync();
+    if (impl_->marked()) {
+      sync();
+    }
   } catch (...) { // NOLINT(bugprone-empty-catch)
   }
 }
@@ -1161,19 +1151,7 @@ auto PackCas::put(std::string_view data) -> std::string {
   mdb_check(mdb_put(impl.wtxn, impl.blobs, &key, &val, MDB_NOOVERWRITE),
             "mdb_put");
   impl.end += stored.size();
-  impl.batch_bytes += stored.size();
-  if (impl.batch_bytes >= kAutoSyncBytes) {
-    if (impl.size_commit_hook) {
-      impl.batch_bytes = 0; // the hook's own puts do not come back here
-      impl.size_commit_hook(hash);
-    }
-    sync();
-  }
   return hash;
-}
-
-void PackCas::on_size_commit(std::function<void(std::string_view)> hook) {
-  impl_->size_commit_hook = std::move(hook);
 }
 
 // pread: immune to truncation, unlike the mmap
@@ -1225,10 +1203,27 @@ auto PackCas::has(std::string_view hash) -> bool {
   return impl_->lookup(hash, entry, nullptr);
 }
 
+void PackCas::batch(const std::function<void()> &fill, bool durable) {
+  auto &impl = *impl_;
+  try {
+    fill();
+    impl.check_writable();
+    if (impl.batch_txn() != nullptr) {
+      impl.commit_batch(durable);
+    }
+  } catch (...) {
+    if (impl.batch_txn() != nullptr) {
+      impl.abort_batch();
+    }
+    throw;
+  }
+}
+
 void PackCas::sync() {
   impl_->check_writable();
   if (impl_->wtxn == nullptr) {
     if (!impl_->marked()) {
+      impl_->check_flush(mdb_env_sync(impl_->env, 1), "env_sync");
       return;
     }
     impl_->begin_batch();
@@ -1236,24 +1231,7 @@ void PackCas::sync() {
   impl_->commit_batch(true);
 }
 
-void PackCas::commit() {
-  impl_->check_writable();
-  if (impl_->wtxn != nullptr) {
-    impl_->commit_batch(false);
-  }
-}
-
 void PackCas::check_live() const { impl_->check_live(); }
-
-void PackCas::abort() noexcept {
-  if (impl_->batch_txn() != nullptr) {
-    impl_->abort_batch();
-  }
-}
-
-auto PackCas::in_batch() const -> bool { return impl_->batch_txn() != nullptr; }
-
-void PackCas::keep_batch() { impl_->callers_batch = true; }
 
 auto PackCas::poison(std::string_view why) noexcept -> int {
   return impl_->poison(why);

@@ -1,7 +1,7 @@
-// On a system with a boot identity commit() waits for no disk, after a
+// On a system with a boot identity batch() waits for no disk, after a
 // marker that names the boot, in every cache, one a fetch stored in too;
 // an open that finds the marker of another boot empties the cache. Without
-// a boot identity commit() syncs the pack before it commits, and leaves the
+// a boot identity batch() syncs the pack before it commits, and leaves the
 // index's meta page to a later flush.
 #include "test_tmp.hpp"
 
@@ -94,7 +94,7 @@ void commit_unclosed(const std::string &dir,
     auto cas = PackCas::open(dir);
     for (const char *item : items) {
       (void)cas->put(item);
-      cas->commit();
+      cas->batch([] {});
     }
     raise(SIGKILL);
   }
@@ -116,7 +116,7 @@ void marked(const std::string &dir) {
     assert(cas->get(blake3_hash("a"), out) && out == "a");
     assert(cas->get(blake3_hash("b"), out) && out == "b");
     (void)cas->put("c");
-    cas->commit();
+    cas->batch([] {});
   }
   assert(!std::filesystem::exists(marker));
   commit_unclosed(dir, {"d"});
@@ -136,13 +136,13 @@ void order(const std::string &dir) {
   (void)cas->put("first");
   calls.clear();
   logging = true;
-  cas->commit();
+  cas->batch([] {});
   logging = false;
   assert(calls == "frdr");
   (void)cas->put("second");
   calls.clear();
   logging = true;
-  cas->commit();
+  cas->batch([] {});
   cas->meta_put("lone", "commit");
   logging = false;
   assert(!calls.empty() && calls.find_first_not_of('m') == std::string::npos);
@@ -161,16 +161,16 @@ void order(const std::string &dir) {
          calls.find_first_not_of('m', 1) == unmark && calls.substr(unmark) == "uud");
 }
 
-// in a cache a fetch stored in, commit() too puts the marker first and
+// in a cache a fetch stored in, batch() too puts the marker first and
 // flushes neither pack nor index; after another handle's sync() removed
-// the marker, the next commit() writes it again
+// the marker, the next batch() writes it again
 void after_fetch(const std::string &dir) {
   (void)fetch(dir);
   auto cas = PackCas::open(dir);
   (void)cas->put("evaluated");
   calls.clear();
   logging = true;
-  cas->commit();
+  cas->batch([] {});
   logging = false;
   assert(calls == "frdr");
   {
@@ -180,7 +180,7 @@ void after_fetch(const std::string &dir) {
   }
   assert(!std::filesystem::exists(dir + "/unsynced"));
   (void)cas->put("again");
-  cas->commit();
+  cas->batch([] {});
   assert(line_of(dir + "/unsynced") == line_of(kBootId));
 }
 
@@ -204,7 +204,7 @@ void unproven(const std::string &dir) {
   fail_dir = true;
   bool threw = false;
   try {
-    cas->commit();
+    cas->batch([] {});
   } catch (const std::exception &) {
     threw = true;
   }
@@ -221,7 +221,7 @@ void unproven(const std::string &dir) {
   (void)cas->put("again");
   calls.clear();
   logging = true;
-  cas->commit();
+  cas->batch([] {});
   logging = false;
   assert(calls == "frdr" && line_of(marker) == line_of(kBootId));
 }
@@ -300,7 +300,7 @@ void unknown_boot(const std::string &dir) {
     (void)cas->put("synced");
     calls.clear();
     logging = true;
-    cas->commit();
+    cas->batch([] {});
     logging = false;
     // the handle's first commit: its directory's fsync comes first, as in
     // order()
@@ -319,7 +319,7 @@ void killed_writer(const std::string &dir) {
   {
     auto cas = PackCas::open(dir);
     (void)cas->put("e");
-    cas->commit();
+    cas->batch([] {});
     assert(line_of(marker) == line_of(kBootId));
     calls.clear();
     logging = true;

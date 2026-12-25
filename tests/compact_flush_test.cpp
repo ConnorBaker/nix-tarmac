@@ -38,7 +38,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
   const std::string first = "first blob", other = "other blob";
   const std::string hash = cas->put(first);
   cas->sync();
-  fail_msync = msyncs + 2; // the commit flushes once, then compact() does
+  // compact()'s sync() and its commit flush once each, then compact() does
+  fail_msync = msyncs + 3;
   bool flush_failed = false;
   try {
     cas->compact([](std::string_view) { return true; });

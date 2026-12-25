@@ -61,8 +61,9 @@ public:
     return cas_->size(blob_id, out);
   }
   auto hasTree(const std::string &tree_id) -> bool;
+  // see PackCas::batch()
+  void batch(const std::function<void()> &fill, bool durable = false);
   void sync();
-  void commit(); // see PackCas::commit()
   auto cas() -> PackCas & { return *cas_; }
 
   // blob roots keep a single object alive without a tree walk

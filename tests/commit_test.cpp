@@ -1,4 +1,4 @@
-// TreeStore::commit(): the batch is committed and the writer lock released
+// TreeStore::batch(): the batch is committed and the writer lock released
 // as by sync(). Without a boot identity the index is flushed once: its meta
 // page is left to a later flush. With one the commit waits for no disk,
 // after the marker that names the boot (marker_test).
@@ -58,7 +58,7 @@ extern "C" int open_large(const char *path, int flags, ...) {
 }
 #endif
 
-// one TreeStore::commit() of a batch that holds a blob and a touch, in a
+// one TreeStore::batch() of a batch that holds a blob and a touch, in a
 // cache that a sync() made before
 static void commit_once(const std::string &dir, bool boot) {
   TreeStore store(PackCas::open(dir), TreeStore::kDefaultTtl,
@@ -73,8 +73,8 @@ static void commit_once(const std::string &dir, bool boot) {
   const unsigned pack = pack_syncs;
   const unsigned index = index_flushes;
 #endif
-  store.commit();
-  store.commit(); // no batch is open: nothing to do
+  store.batch([] {});
+  store.batch([] {}); // no batch is open: nothing to do
 #ifdef __linux__
   if (boot) {
     // the commit waits for no disk, after the marker that names the boot:

@@ -130,17 +130,6 @@ auto flush_tree(TreeStore &store, MemNode &root) -> std::string {
   return std::move(root.id);
 }
 
-// the tree as it stands, without consuming it
-auto snapshot_tree(TreeStore &store, const MemNode &dir) -> std::string {
-  std::vector<TreeEntry> entries;
-  entries.reserve(dir.children.size());
-  for (const auto &[name, sub] : dir.children) {
-    entries.push_back(
-        {name, sub.type, sub.type == 'd' ? snapshot_tree(store, sub) : sub.id});
-  }
-  return store.putTree(entries);
-}
-
 auto lookup_node(const MemNode &root,
                  const std::vector<std::string_view> &comps)
     -> const MemNode * {
@@ -446,10 +435,6 @@ auto TreeStore::hasTree(const std::string &tree_id) -> bool {
 
 auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   const ArchivePtr guard(arc, archive_read_free);
-  // a failure anywhere below, in the archive or in a write, drops the
-  // batch opened below instead of keeping the writer until this process
-  // commits again; a batch the caller had open is left to the caller
-  const BatchGuard batch(store.cas());
   ItemQueue queue;
   int64_t newest = 0; // the producer's until it is joined
   std::jthread producer([&] -> void {
@@ -462,39 +447,28 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   });
 
   IngestResult res;
-  MemNode root;
-  TarItem item;
-  // A large ingest is committed in pieces, and the writer lock is free
-  // after each. Until the root below exists, another process's collection
-  // would drop the blobs of an earlier piece, so each piece carries roots
-  // of its own: the tree so far, and the blob just put, which is not in
-  // that tree yet. They expire like any other root.
-  store.cas().on_size_commit([&](std::string_view blob) -> void {
-    store.registerRoot(snapshot_tree(store, root));
-    store.registerRoot(std::string(blob), false);
-  });
-  // the hook names this frame: it goes before the tree is consumed below,
-  // and on a throw
-  std::unique_ptr<PackCas, void (*)(PackCas *)> unhook(
-      &store.cas(), [](PackCas *cas) -> void { cas->on_size_commit(nullptr); });
   try {
-    while (queue.pop(item)) {
-      apply_item(store, root, item, res);
-    }
+    store.batch(
+        [&] -> void {
+          MemNode root;
+          TarItem item;
+          while (queue.pop(item)) {
+            apply_item(store, root, item, res);
+          }
+          producer.join();
+          if (queue.err) {
+            std::rethrow_exception(queue.err);
+          }
+          res.root = flush_tree(store, root);
+          store.registerRoot(res.root);
+        },
+        true);
   } catch (...) {
     queue.close(); // unblock the producer so jthread can join
     throw;
   }
-  unhook.reset();
-  producer.join();
-  if (queue.err) {
-    std::rethrow_exception(queue.err);
-  }
 
   res.last_modified = newest;
-  res.root = flush_tree(store, root);
-  store.registerRoot(res.root);
-  store.sync();
   store.maybeGc();
   return res;
 }
@@ -612,14 +586,18 @@ TreeStore::~TreeStore() {
   }
 }
 
+void TreeStore::batch(const std::function<void()> &fill, bool durable) {
+  cas_->batch(
+      [&] -> void {
+        fill();
+        flush_touches();
+      },
+      durable);
+}
+
 void TreeStore::sync() {
   flush_touches();
   cas_->sync();
-}
-
-void TreeStore::commit() {
-  flush_touches();
-  cas_->commit();
 }
 
 void TreeStore::flush_touches() {

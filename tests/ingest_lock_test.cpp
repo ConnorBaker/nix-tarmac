@@ -5,7 +5,6 @@
 // writes; what the batch wrote is gone from the index and from the pack,
 // or committed after a failed index flush alone; and what an earlier
 // handle committed still reads back.
-// A batch that the caller had open before an ingest stays the caller's.
 #include "pack_cas.hpp"
 #include "test_tmp.hpp"
 #include "tree.hpp"
@@ -198,30 +197,6 @@ void failed_ingest_frees_writer(const std::string &dir, const std::string &tar,
   check(size_after == size, "the pack kept the bytes written before " + what);
 }
 
-// a batch that the caller had open before the ingest is the caller's: an
-// ingest that fails before its commit leaves it open, and the caller's
-// sync() commits it. The batch after it is the next failed ingest's own.
-void failed_ingest_keeps_callers_batch(const std::string &dir,
-                                       const std::string &tar) {
-  TreeStore store(PackCas::open(dir));
-  const std::string blob = "written by the caller before the ingest";
-  const std::string id = store.putBlob(blob);
-  store.registerRoot(id, false);
-  bool theirs = true;
-  std::thread([&] { theirs = store.cas().in_batch(); }).join();
-  check(!theirs, "another thread's batch counted as the calling thread's");
-  check(ingest_fails(store, tar), "ingested inside the caller's batch");
-  store.sync();
-  std::string stamp;
-  check(reads_back(store.cas(), blob),
-        "a failed ingest dropped the blob its caller wrote before it");
-  check(store.cas().meta_get("B" + id, stamp),
-        "a failed ingest dropped the root record its caller wrote before it");
-  check(ingest_fails(store, tar), "ingested after the caller's commit");
-  check(writer_free(dir),
-        "the writer lock kept after an ingest that failed after a commit");
-}
-
 #ifdef __linux__
 // a commit that fails at its pack flush, at its index commit or at its
 // index flush; the last alone leaves the batch committed
@@ -256,7 +231,6 @@ void failed_commit_frees_writer(const std::string &dir) {
     if (failure.nth == &fail_fdatasync) {
       other_thread_writes(*cas, "a failed " + failure.what);
     }
-    check(!cas->in_batch(), "a batch left open by a failed " + failure.what);
     const bool there = failure.committed ? reads_back(*cas, blob)
                                          : cas->has(blake3_hash(blob));
     check(there == failure.committed,
@@ -282,60 +256,8 @@ void failed_commit_frees_writer(const std::string &dir) {
   check(fail_ftruncate == 0, "the cut of the pack was not reached");
   check(error.ends_with(std::strerror(EIO)),
         "the pack flush's error was renamed: " + error);
-  // no batch is open now, so abort() does not reach the cut
-  fail_ftruncate = 1;
-  cas->abort();
-  check(fail_ftruncate == 1, "abort() cut the pack with no batch open");
-  fail_ftruncate = 0;
 }
 
-// an ingest whose own commit fails at its pack flush, inside a batch
-// that its caller had open: the batch stays open and stays the caller's,
-// whose sync() commits it. The batch after it is nobody's: the same
-// failure drops it.
-void failed_flush_keeps_callers_batch(const std::string &dir,
-                                      const std::string &tar) {
-  TreeStore store(PackCas::open(dir));
-  const std::string blob = "written by the caller before the ingest";
-  const std::string id = store.putBlob(blob);
-  store.registerRoot(id, false);
-  fail_fdatasync = 1;
-  check(ingest_fails(store, tar), "ingested although its pack flush failed");
-  const bool held = !writer_free(dir);
-  store.sync();
-  std::string stamp;
-  check(reads_back(store.cas(), blob),
-        "an ingest's failed pack flush dropped the blob its caller wrote");
-  check(store.cas().meta_get("B" + id, stamp),
-        "an ingest's failed pack flush dropped its caller's root record");
-  check(held, "an ingest's failed pack flush gave up its caller's lock");
-  (void)store.putBlob("written in the batch after the caller's");
-  fail_fdatasync = 1;
-  std::string error;
-  try {
-    store.sync();
-  } catch (const std::exception &err) {
-    error = err.what();
-  }
-  check(error.starts_with("fdatasync pack"), "no failed flush: " + error);
-  check(writer_free(dir), "the writer lock kept after a failed fdatasync pack "
-                          "in the batch after a caller's");
-  // an ingest on another thread fails at its first write and does not
-  // make this thread's batch a caller's: the same failure drops it too
-  (void)store.putBlob("written while another thread ingests");
-  bool failed = false;
-  std::thread([&] { failed = ingest_fails(store, tar); }).join();
-  check(failed, "ingested into another thread's batch");
-  check(!writer_free(dir),
-        "another thread's failed ingest freed this thread's batch");
-  fail_fdatasync = 1;
-  try {
-    store.sync();
-  } catch (const std::exception &) { // NOLINT(bugprone-empty-catch)
-  }
-  check(writer_free(dir), "the writer lock kept after a failed fdatasync pack "
-                          "in a batch another thread's ingest met");
-}
 #endif
 
 } // namespace
@@ -357,11 +279,8 @@ int main() {
                              "a hard link to a directory");
   failed_ingest_frees_writer(base + "/cut-first", whole.substr(0, 100000), a,
                              "an archive cut inside its first member");
-  failed_ingest_keeps_callers_batch(base + "/callers-batch",
-                                    whole.substr(0, whole.size() - 100000));
 #ifdef __linux__
   failed_commit_frees_writer(base + "/commit");
-  failed_flush_keeps_callers_batch(base + "/callers-flush", whole);
 #endif
 
   puts("ingest lock test ok");

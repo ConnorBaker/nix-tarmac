@@ -90,7 +90,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
   unsigned before = msyncs;
   txns = write_txns;
   store.sync();
-  assert(msyncs == before + 1);
+  assert(msyncs == before + 2); // its own, and sync()'s of the index
   assert(write_txns == txns + 1);
 
   // a pass that expires many roots flushes as often as one that expires

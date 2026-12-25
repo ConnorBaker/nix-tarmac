@@ -233,7 +233,7 @@ void pack_flush_fails(const std::string &dir, bool &fail,
         "the cache was marked after a failed " + what +
             " that no commit waited for");
   (void)cas->put("waits for a flush");
-  cas->commit();
+  cas->batch([] {});
   auto late = PackCas::open(dir);
   (void)late->put("in the batch");
   fail = true;
@@ -247,7 +247,7 @@ void pack_flush_fails(const std::string &dir, bool &fail,
 void mark_without_room(const std::string &dir) {
   auto cas = with_blob(dir);
   (void)cas->put("waits for a flush");
-  cas->commit();
+  cas->batch([] {});
   auto other = PackCas::open(dir);
   (void)cas->put("in the batch");
   fail_pack = true;
@@ -269,7 +269,7 @@ void lost_while_copied(const std::string &dir) {
   auto other = PackCas::open(dir);
   before_lock = [&] {
     (void)other->put("waits for a flush");
-    other->commit();
+    other->batch([] {});
   };
   std::string error = "none";
   try {
@@ -289,18 +289,6 @@ void lost_while_copied(const std::string &dir) {
   resets(std::move(cas), dir, "flush of the pack that was copied");
 }
 
-// A batch that its caller keeps open over a failed pack flush is dropped
-// where the handle takes no further write: the writer is free.
-void refused_batch(const std::string &dir) {
-  auto cas = with_blob(dir);
-  (void)cas->put("waits for a flush");
-  cas->commit();
-  (void)cas->put("in its caller's batch");
-  cas->keep_batch();
-  fail_pack = true;
-  check(throws([&] { cas->sync(); }) && !fail_pack, "no failed pack flush");
-  check(writer_free(dir), "a refused handle kept a batch and the writer");
-}
 
 } // namespace
 #endif
@@ -330,8 +318,6 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
   pack_flush_fails(marking, fail_pack, "pack flush");
   marking = dir + "/dir";
   pack_flush_fails(marking, fail_dir, "directory flush");
-  marking = dir + "/refused";
-  refused_batch(marking);
   marking = dir + "/no-room";
   mark_without_room(marking);
   marking = dir + "/copied";
@@ -341,7 +327,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
               [](PackCas &cas) { cas.meta_put("other", "v"); });
   write_fails(dir + "/meta-del", 1, "commit of a meta_del",
               [](PackCas &cas) { cas.meta_del("key"); });
-  write_fails(dir + "/compact", 1, "commit of a compaction", [](PackCas &cas) {
+  // the sync() that a compaction begins with flushes once
+  write_fails(dir + "/compact", 2, "commit of a compaction", [](PackCas &cas) {
     cas.compact([](std::string_view) { return true; });
   });
   {
@@ -385,8 +372,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
   {
     // Another thread of the handle begins a batch while a commit is
     // failing: its put() passed before the failure was known. Its sync()
-    // is refused, and the refusal drops that batch, though its caller
-    // keeps it open, and frees the writer.
+    // is refused, and the refusal drops that batch and frees the writer.
     const std::string shared = dir + "/other-thread";
     auto cas = with_blob(shared);
     std::promise<void> told;
@@ -395,7 +381,6 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
     in_failed_msync = [&] {
       other = std::thread([&] {
         (void)cas->put("begun while a commit was failing");
-        cas->keep_batch();
         told.get_future().wait();
         refused = throws([&] { cas->sync(); });
       });

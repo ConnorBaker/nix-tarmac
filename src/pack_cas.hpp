@@ -42,30 +42,21 @@ public:
   auto operator=(PackCas &&) -> PackCas & = delete;
 
   [[nodiscard]] auto put(std::string_view data) -> std::string;
-  // put() commits a batch that has grown large and frees the writer lock.
-  // hook(hash) runs before that commit and in its transaction, with the
-  // blob just put, so the caller can root what the batch holds so far.
-  void on_size_commit(std::function<void(std::string_view)> hook);
   [[nodiscard]] auto get(std::string_view hash, std::string &out) -> bool;
   // out points into the mmap (raw blobs) or into scratch (compressed)
   [[nodiscard]] auto get_view(std::string_view hash, std::string &scratch,
                               std::string_view &out) -> bool;
   [[nodiscard]] auto size(std::string_view hash, uint64_t &out) -> bool;
   [[nodiscard]] auto has(std::string_view hash) -> bool;
+  // The first put() opens a batch, which holds the writer lock. batch()
+  // commits what fill wrote, or drops it if fill or the commit throws. The
+  // commit is as sync()'s if durable. If not, it waits for no disk on a
+  // system with a boot identity, and the next open after an unclean shutdown
+  // empties the cache; without one a system crash may undo the batch but
+  // cannot tear it.
+  void batch(const std::function<void()> &fill, bool durable = false);
+  // Commits an open batch and flushes it with every earlier commit.
   void sync();
-  // sync(), except: on a system with a boot identity it waits for no disk,
-  // and the next open after an unclean shutdown empties the cache; without
-  // one it does not force the index's meta page to disk, so a system crash
-  // may undo the batch but cannot tear it
-  void commit();
-  // drops the batch this thread has open, if any: its blobs, its records
-  // and the writer lock. For a write that failed part way.
-  void abort() noexcept;
-  // whether this thread has a batch open
-  [[nodiscard]] auto in_batch() const -> bool;
-  // the open batch is left open by a pack flush that fails, for a later
-  // sync() to commit, unless the failure marks the cache
-  void keep_batch();
   // marks the cache: the next open() of its directory resets it and says
   // the last call's `why`. Returns 0, or the errno of a call that failed,
   // which it also writes to the system log: the mark's creation, after
@@ -99,33 +90,6 @@ private:
   static void open_once(const std::string &dir, Impl *impl);
   explicit PackCas(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
-};
-
-// Made while this thread has no batch open: drops the batch the thread
-// has open when the scope is left, so a write that failed part way does
-// not keep the writer until this process commits again or exits. Made
-// while it has one: that batch is the caller's, the guard drops nothing
-// when the scope is left, and a failed pack flush leaves that batch open
-// unless it marks the cache.
-class BatchGuard {
-public:
-  explicit BatchGuard(PackCas &cas) : cas_(cas.in_batch() ? nullptr : &cas) {
-    if (cas_ == nullptr) {
-      cas.keep_batch();
-    }
-  }
-  ~BatchGuard() {
-    if (cas_ != nullptr) {
-      cas_->abort();
-    }
-  }
-  BatchGuard(const BatchGuard &) = delete;
-  BatchGuard(BatchGuard &&) = delete;
-  auto operator=(const BatchGuard &) -> BatchGuard & = delete;
-  auto operator=(BatchGuard &&) -> BatchGuard & = delete;
-
-private:
-  PackCas *cas_;
 };
 
 #endif
